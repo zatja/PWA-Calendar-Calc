@@ -672,10 +672,12 @@
 
 
 
+    <script src="lib/tz-lookup.js"></script>
+    <script src="lib/astronomy.browser.min.js"></script>
     <script src="i18n.js"></script>
     <script>
         // Inicializace i18n hned po startu
-        initI18n();
+        window.i18nPromise = initI18n();
     </script>
     <div class="header">
         <h1 data-i18n="app_title">Kalendářní kalkulátor</h1>
@@ -1126,7 +1128,7 @@
         </div>
         <div class="input-section">
             <label class="input-label" data-i18n="year_label">Rok:</label>
-            <input type="number" id="eclipsesYear" class="number-input" placeholder="2025" min="1900" max="2100">
+            <input type="number" id="eclipsesYear" class="number-input" placeholder="2025" min="1000" max="3000">
         </div>
         <button id="eclipsesBtn" class="calculate-btn" data-i18n="find_eclipses">Najít zatmění</button>
     </div>
@@ -1161,10 +1163,9 @@
                 <input type="time" id="siderealTime" class="date-input">
             </div>
             <div class="input-col">
-                <label class="input-label" data-i18n="dst_label">Daylight saving time (DST):</label>
-                <select id="siderealDST" class="date-input">
-                    <option value="0" data-i18n="winter_time">Winter time (standard)</option>
-                    <option value="1" data-i18n="summer_time">Summer time (+1 hour)</option>
+                <label class="input-label" for="siderealTimezone" data-i18n="timezone">Time zone:</label>
+                <select id="siderealTimezone" class="date-input">
+                    <option value="auto" selected data-i18n="timezone_device">Same as this device</option>
                 </select>
             </div>
         </div>
@@ -1172,8 +1173,8 @@
         <div class="input-section">
             <label class="input-label" data-i18n="longitude">Longitude:</label>
             <input type="text" id="siderealLongitude" class="location-input" placeholder="14.4378" step="0.0001" min="-180" max="180" inputmode="numeric">
-            <div class="format-hint">
-                Prague: 14.4378° • London: -0.1278° • New York: -74.0060°<br>Time zone will be automatically calculated from longitude (15° = 1 hour)
+            <div class="format-hint" data-i18n="sidereal_hint">
+                Prague: 14.4378 • London: -0.1278 • New York: -74.0060<br>Select the time zone in which you entered the time
             </div>
         </div>
 
@@ -1523,7 +1524,7 @@ function showLoading() {
 var display = getCurrentDisplay();
 if (display) {
 display.className = 'display';
-display.innerHTML = '<div class="display-text"><span class="loading"></span><span data-i18n="calculating">Počítám...</span></div>';
+display.innerHTML = '<div class="display-text"><span class="loading"></span><span>' + i18n("calculating") + '</span></div>';
 }
 }
 
@@ -1665,29 +1666,64 @@ return null;
 }
 }
 
-// Optimalizovaná validace
-function validateDate(day, month, year) {
-if (day < 1 || day > 31) return i18n("day_must_be_1_31");
-if (month < 1 || month > 12) return i18n("month_must_be_1_12");
-if (year < 1) return i18n("year_must_be_at_least_1");
+// Validace data. calendar: 'gregorian' | 'julian' | nezadáno (juliánský do 4.10.1582, pak gregoriánský)
+function validateDate(day, month, year, calendar) {
+    if (day < 1 || day > 31) return i18n("day_must_be_1_31");
+    if (month < 1 || month > 12) return i18n("month_must_be_1_12");
+    if (year < 1) return i18n("year_must_be_at_least_1");
 
-var daysInMonth = [31,
-isLeapYear(year) ? 29: 28,
-31,
-30,
-31,
-30,
-31,
-31,
-30,
-31,
-30,
-31];
-if (day > daysInMonth[month - 1]) {
-var monthName = getMonthName(month);
-return monthName + " má pouze " + daysInMonth[month - 1] + " dní";
+    var leap = isLeapYear(year);
+    if (calendar === 'julian') leap = year % 4 === 0;
+    if (calendar === 'gregorian') leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+
+    var daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (day > daysInMonth[month - 1]) {
+        return i18n("month_has_only_days", {
+            month: getMonthName(month),
+            days: daysInMonth[month - 1]
+        });
+    }
+    return null;
 }
-return null;
+
+// Načte datum z textu a zkontroluje ho. Při chybě ji zobrazí a vrátí null.
+function readDate(dateString, calendar) {
+    var parsed = parseDate(dateString);
+    if (!parsed) {
+        showError(i18n("invalid_date_format_short"));
+        return null;
+    }
+    var error = validateDate(parsed.day, parsed.month, parsed.year, calendar);
+    if (!error && parsed.year > 9999) error = i18n("enter_valid_year");
+    if (!error && !calendar && parsed.year === 1582 && parsed.month === 10 && parsed.day >= 5 && parsed.day <= 14) {
+        error = i18n("result_date_nonexistent", {
+            date: formatDate(parsed)
+        }) + '<br><small>' + i18n("result_calendar_transition") + '</small>';
+    }
+    if (error) {
+        showError(error);
+        return null;
+    }
+    return parsed;
+}
+
+// Převede souřadnici na číslo; přijímá desetinnou tečku i čárku. Neplatný text vrátí NaN.
+function parseCoordinate(text) {
+    var cleaned = String(text).trim().replace(',', '.').replace('\u2212', '-').replace(/\s*°$/, '');
+    return /^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(cleaned) ? parseFloat(cleaned) : NaN;
+}
+
+// Zobrazí načítání, provede výpočet a vypíše výsledek; chyba nikdy nenechá viset "Počítám..."
+function runCalculation(compute) {
+    showLoading();
+    setTimeout(function() {
+        try {
+            showResult(compute());
+        } catch (e) {
+            console.error('Calculation failed:', e);
+            showError(i18n("error_calculation"));
+        }
+    }, 300);
 }
 
 function isLeapYear(year) {
@@ -1777,24 +1813,9 @@ return i18n("error_calculation");
 }
 }
 
-// Optimalizovaná funkce getDayOfWeekSimple
+// Název dne v týdnu z juliánského dne (JDN 0 = pondělí)
 function getDayOfWeekSimple(d, m, r) {
-var me = m,
-rr = r;
-if (m < 3) {
-me = m + 12;
-rr = r - 1;
-}
-
-if (r < 1582 || (r === 1582 && m < 10) || (r === 1582 && m === 10 && d <= 4)) {
-var h = ((d + Math.floor((13 * (me + 1)) / 5) + rr + Math.floor(rr / 4) - 1) % 7 + 7) % 7;
-return getWeekdayName((h + 5) % 7, false); // lowercase = true
-} else {
-var k = rr % 100;
-var j = Math.floor(rr / 100);
-var h = ((d + Math.floor((13 * (me + 1)) / 5) + k + Math.floor(k / 4) + Math.floor(j / 4) - (2 * j)) % 7 + 7) % 7;
-return getWeekdayName(h, false); // lowercase = true
-}
+    return getWeekdayName((getHistoricalJDN(d, m, r) + 1) % 7, false);
 }
 
 // Julian day number calculations
@@ -1849,312 +1870,327 @@ year: year
 };
 }
 
+// Juliánský den podle historického kalendáře: do 4.10.1582 juliánský, od 15.10.1582 gregoriánský
+var GREGORIAN_START_JDN = 2299161;
+
+function getHistoricalJDN(day, month, year) {
+    var isJulian = year < 1582 || (year === 1582 && (month < 10 || (month === 10 && day < 15)));
+    return getJulianDayNumber(day, month, year, isJulian);
+}
+
+function getHistoricalDate(jdn) {
+    return getDateFromJulianDay(jdn, jdn < GREGORIAN_START_JDN);
+}
+
 // Date arithmetic
 function addDays(date, days) {
-var newDate = new Date(date.year, date.month - 1, date.day);
-newDate.setDate(newDate.getDate() + days);
-return {
-day: newDate.getDate(),
-month: newDate.getMonth() + 1,
-year: newDate.getFullYear()
-};
+    return getHistoricalDate(getHistoricalJDN(date.day, date.month, date.year) + days);
+}
+
+// Počet celých kalendářních roků mezi dvěma daty (na pořadí nezáleží)
+function getFullYears(date1, date2) {
+    var swap = getHistoricalJDN(date1.day, date1.month, date1.year) > getHistoricalJDN(date2.day, date2.month, date2.year);
+    var from = swap ? date2 : date1;
+    var to = swap ? date1 : date2;
+    var years = to.year - from.year;
+    if (to.month < from.month || (to.month === from.month && to.day < from.day)) years--;
+    return years;
+}
+
+// Čas UTC v milisekundách pro kalendářní datum a hodinu
+function getUtcMs(day, month, year, hours) {
+    return (getHistoricalJDN(day, month, year) - 2440588) * 86400000 + (hours || 0) * 3600000;
+}
+
+// Kalendářní datum z časového údaje v milisekundách
+function getDateFromMs(ms) {
+    return getHistoricalDate(Math.floor(ms / 86400000) + 2440588);
+}
+
+function pad2(n) {
+    return (n < 10 ? '0' : '') + n;
 }
 
 function formatDate(date) {
 return date.day + '.' + date.month + '.' + date.year;
 }
 
-// Easter calculation
+// Easter calculation: do roku 1582 juliánské pravidlo, od roku 1583 gregoriánské
 function getEasterDate(year) {
-var a = year % 19;
-var b = Math.floor(year / 100);
-var c = year % 100;
-var d = Math.floor(b / 4);
-var e = b % 4;
-var f = Math.floor((b + 8) / 25);
-var g = Math.floor((b - f + 1) / 3);
-var h = (19 * a + b - d - g + 15) % 30;
-var i = Math.floor(c / 4);
-var k = c % 4;
-var l = (32 + 2 * e + 2 * i - h - k) % 7;
-var m = Math.floor((a + 11 * h + 22 * l) / 451);
-var month = Math.floor((h + l - 7 * m + 114) / 31);
-var day = ((h + l - 7 * m + 114) % 31) + 1;
+    var a, b, c, d, e;
+    if (year < 1583) {
+        a = year % 4;
+        b = year % 7;
+        c = year % 19;
+        d = (19 * c + 15) % 30;
+        e = (2 * a + 4 * b - d + 34) % 7;
+        return {
+            day: ((d + e + 114) % 31) + 1,
+            month: Math.floor((d + e + 114) / 31),
+            year: year
+        };
+    }
 
-return {
-day: day,
-month: month,
-year: year
-};
+    a = year % 19;
+    b = Math.floor(year / 100);
+    c = year % 100;
+    d = Math.floor(b / 4);
+    e = b % 4;
+    var f = Math.floor((b + 8) / 25);
+    var g = Math.floor((b - f + 1) / 3);
+    var h = (19 * a + b - d - g + 15) % 30;
+    var i = Math.floor(c / 4);
+    var k = c % 4;
+    var l = (32 + 2 * e + 2 * i - h - k) % 7;
+    var m = Math.floor((a + 11 * h + 22 * l) / 451);
+    return {
+        day: ((h + l - 7 * m + 114) % 31) + 1,
+        month: Math.floor((h + l - 7 * m + 114) / 31),
+        year: year
+    };
 }
 
-// Enhanced Moon phase calculations
-function getMoonAge(day, month, year) {
-var jd = getJulianDayNumber(day, month, year);
-var newMoonJD = 2451549.5; // JD nového měsíce 6.1.2000
-var synodicMonth = 29.53058867; // synodický měsíc ve dnech
+// Skutečný stav Měsíce ve 12:00 UTC daného dne (knihovna Astronomy Engine)
+// age = dny od posledního novu, angle = fázový úhel 0-360° (0 nov, 90 první čtvrť, 180 úplněk, 270 poslední čtvrť)
+function getMoonInfo(day, month, year) {
+    var date = new Date(getUtcMs(day, month, year, 12));
+    var angle = Astronomy.MoonPhase(date);
+    // Poslední nov nastal nejvýše 30 dní zpět; hledá se dopředu, dokud není překročen zadaný okamžik
+    var newMoon = Astronomy.SearchMoonPhase(0, new Date(date.getTime() - 31 * 86400000), 35);
+    var next = Astronomy.SearchMoonPhase(0, new Date(newMoon.date.getTime() + 86400000), 35);
+    if (next.date <= date) newMoon = next;
 
-var daysSinceNewMoon = (jd - newMoonJD) % synodicMonth;
-if (daysSinceNewMoon < 0) daysSinceNewMoon += synodicMonth;
-
-return daysSinceNewMoon;
+    return {
+        age: (date - newMoon.date) / 86400000,
+        angle: angle,
+        illumination: Astronomy.Illumination('Moon', date).phase_fraction * 100
+    };
 }
 
-// Optimalizovaná funkce getMoonPhase
-function getMoonPhase(age) {
-if (age < 1.84566) return i18n("moon_new");
-else if (age < 5.53699) return i18n("moon_waxing_crescent");
-else if (age < 9.22831) return i18n("moon_first_quarter");
-else if (age < 12.91963) return i18n("moon_waxing_gibbous");
-else if (age < 16.61096) return i18n("moon_full");
-else if (age < 20.30228) return i18n("moon_waning_gibbous");
-else if (age < 23.99361) return i18n("moon_last_quarter");
-else if (age < 27.68493) return i18n("moon_waning_crescent");
-else return i18n("moon_new");
+// Osmina cyklu podle fázového úhlu: 0 nov, 1 dorůstající srpek ... 7 ubývající srpek
+function getMoonPhaseIndex(angle) {
+    return Math.floor((angle + 22.5) / 45) % 8;
+}
+
+function getMoonPhase(angle) {
+    return i18n(["moon_new", "moon_waxing_crescent", "moon_first_quarter", "moon_waxing_gibbous",
+        "moon_full", "moon_waning_gibbous", "moon_last_quarter", "moon_waning_crescent"][getMoonPhaseIndex(angle)]);
 }
 
 
-function getMoonEmoji(age) {
-if (age < 1.84566) return "🌑";
-else if (age < 5.53699) return "🌒";
-else if (age < 9.22831) return "🌓";
-else if (age < 12.91963) return "🌔";
-else if (age < 16.61096) return "🌕";
-else if (age < 20.30228) return "🌖";
-else if (age < 23.99361) return "🌗";
-else if (age < 27.68493) return "🌘";
-else return "🌑";
+function getMoonEmoji(angle) {
+    return ["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"][getMoonPhaseIndex(angle)];
 }
 
-// Corrected sun events calculations using NOAA algorithm with proper timezone handling
+// Deklinace Slunce (radiány) a rovnice času (minuty) pro daný okamžik UTC - algoritmus NOAA
+function getSunParameters(ms) {
+    var T = (ms / 86400000 + 2440587.5 - 2451545.0) / 36525.0; // Centuries since J2000
+
+    // Solar mean longitude (degrees)
+    var L0 = (280.46646 + T * (36000.76983 + T * 0.0003032)) % 360;
+    if (L0 < 0) L0 += 360;
+
+    // Solar mean anomaly (degrees)
+    var M = (357.52911 + T * (35999.05029 - T * 0.0001537)) % 360;
+    var M_rad = M * Math.PI / 180;
+
+    // Earth's eccentricity
+    var e = 0.016708634 - T * (0.000042037 + T * 0.0000001267);
+
+    // Sun's equation of center (degrees)
+    var C = Math.sin(M_rad) * (1.914602 - T * (0.004817 + T * 0.000014)) +
+        Math.sin(2 * M_rad) * (0.019993 - T * 0.000101) +
+        Math.sin(3 * M_rad) * 0.000289;
+
+    // Apparent longitude (degrees)
+    var omega = (125.04 - 1934.136 * T) * Math.PI / 180;
+    var apparentLon = L0 + C - 0.00569 - 0.00478 * Math.sin(omega);
+
+    // Obliquity of ecliptic (degrees)
+    var epsilon0 = 23 + (26 + (21.448 - T * (46.815 + T * (0.00059 - T * 0.001813))) / 60) / 60;
+    var epsilon_rad = (epsilon0 + 0.00256 * Math.cos(omega)) * Math.PI / 180;
+
+    // Equation of time (minutes)
+    var y = Math.pow(Math.tan(epsilon_rad / 2), 2);
+    var L0_rad = L0 * Math.PI / 180;
+    var eqTime = 4 * (180 / Math.PI) * (
+        y * Math.sin(2 * L0_rad) -
+        2 * e * Math.sin(M_rad) +
+        4 * e * y * Math.sin(M_rad) * Math.cos(2 * L0_rad) -
+        0.5 * y * y * Math.sin(4 * L0_rad) -
+        1.25 * e * e * Math.sin(2 * M_rad)
+    );
+
+    return {
+        declination: Math.asin(Math.sin(epsilon_rad) * Math.sin(apparentLon * Math.PI / 180)),
+        eqTime: eqTime
+    };
+}
+
+// Kosinus hodinového úhlu východu/západu (střed Slunce 0,833° pod obzorem: refrakce + poloměr)
+function getSunCosHourAngle(latitude, declination) {
+    var latRad = latitude * Math.PI / 180;
+    return (Math.cos(90.833 * Math.PI / 180) - Math.sin(latRad) * Math.sin(declination)) /
+        (Math.cos(latRad) * Math.cos(declination));
+}
+
+// Okamžik východu (direction = -1) nebo západu (+1) v ms UTC.
+// Poloha Slunce se zpřesňuje pro samotný okamžik jevu, ne jen pro poledne.
+function findSunEvent(meanNoon, latitude, direction) {
+    var time = meanNoon;
+    for (var i = 0; i < 6; i++) {
+        var sun = getSunParameters(time);
+        var cosHA = Math.max(-1, Math.min(1, getSunCosHourAngle(latitude, sun.declination)));
+        var hourAngle = Math.acos(cosHA) * 180 / Math.PI;
+        time = meanNoon - sun.eqTime * 60000 + direction * hourAngle * 240000;
+    }
+    return time;
+}
+
+// Východ a západ slunce v občanském čase zadaného místa
 function calculateSunEvents(day, month, year, latitude, longitude) {
-try {
-var jd = getJulianDayNumber(day, month, year);
-var T = (jd - 2451545.0) / 36525.0; // Centuries since J2000
+    try {
+        var dayMs = getUtcMs(day, month, year, 0);
+        var zone = determineTimezone(latitude, longitude);
 
-// Check for polar regions
-if (Math.abs(latitude) > 66.5) {
-return handlePolarRegions(day, month, year, latitude, longitude);
+        // Sluneční poledne, které připadá na zadané místní datum
+        var meanNoon = dayMs + (12 - longitude / 15) * 3600000;
+        var localNoon = meanNoon + getZoneOffset(zone, meanNoon);
+        meanNoon -= Math.floor((localNoon - dayMs) / 86400000) * 86400000;
+        var noon = meanNoon - getSunParameters(meanNoon).eqTime * 60000;
+        noon = meanNoon - getSunParameters(noon).eqTime * 60000;
+
+        var sun = getSunParameters(noon);
+        var declination = (sun.declination * 180 / Math.PI).toFixed(2) + '°';
+        var cosHA = getSunCosHourAngle(latitude, sun.declination);
+
+        // Polární noc / polární den
+        if (cosHA > 1) {
+            return {
+                sunrise: i18n("sun_never_rises"),
+                sunset: i18n("sun_never_rises"),
+                dayLength: "0:00",
+                declination: declination,
+                polarNight: true
+            };
+        }
+        if (cosHA < -1) {
+            return {
+                sunrise: i18n("sun_never_sets"),
+                sunset: i18n("sun_never_sets"),
+                dayLength: "24:00",
+                declination: declination,
+                polarDay: true
+            };
+        }
+
+        var sunriseMs = findSunEvent(meanNoon, latitude, -1);
+        var sunsetMs = findSunEvent(meanNoon, latitude, 1);
+        var minutes = Math.round((sunsetMs - sunriseMs) / 60000);
+        var offset = getZoneOffset(zone, noon);
+
+        return {
+            sunrise: formatLocalTime(sunriseMs, zone, dayMs),
+            sunset: formatLocalTime(sunsetMs, zone, dayMs),
+            dayLength: formatHoursMinutes(Math.floor(minutes / 60), minutes % 60),
+            declination: declination,
+            eqTime: sun.eqTime.toFixed(1) + ' min',
+            timezone: formatOffset(offset) + ' (' + zone + ')',
+            isDST: isDaylightSaving(zone, noon)
+        };
+    } catch (error) {
+        console.error('Sun events failed:', error);
+        return {
+            error: true
+        };
+    }
 }
 
-// Solar mean longitude (degrees)
-var L0 = (280.46646 + T * (36000.76983 + T * 0.0003032)) % 360;
-if (L0 < 0) L0 += 360;
-
-// Solar mean anomaly (degrees)
-var M = (357.52911 + T * (35999.05029 - T * 0.0001537)) % 360;
-var M_rad = M * Math.PI / 180;
-
-// Earth's eccentricity
-var e = 0.016708634 - T * (0.000042037 + T * 0.0000001267);
-
-// Sun's equation of center (degrees)
-var C = Math.sin(M_rad) * (1.914602 - T * (0.004817 + T * 0.000014)) +
-Math.sin(2 * M_rad) * (0.019993 - T * 0.000101) +
-Math.sin(3 * M_rad) * 0.000289;
-
-// True longitude (degrees)
-var trueLon = L0 + C;
-
-// Apparent longitude - nutation correction (degrees)
-var omega = (125.04 - 1934.136 * T) * Math.PI / 180;
-var apparentLon = trueLon - 0.00569 - 0.00478 * Math.sin(omega);
-
-// Obliquity of ecliptic (degrees)
-var epsilon0 = 23 + (26 + (21.448 - T * (46.815 + T * (0.00059 - T * 0.001813))) / 60) / 60;
-var epsilon = epsilon0 + 0.00256 * Math.cos(omega);
-var epsilon_rad = epsilon * Math.PI / 180;
-var apparentLon_rad = apparentLon * Math.PI / 180;
-
-// Solar declination (radians)
-var declination = Math.asin(Math.sin(epsilon_rad) * Math.sin(apparentLon_rad));
-
-// Equation of time (minutes)
-var y = Math.pow(Math.tan(epsilon_rad / 2), 2);
-var L0_rad = L0 * Math.PI / 180;
-var eqTime = 4 * (180 / Math.PI) * (
-y * Math.sin(2 * L0_rad) -
-2 * e * Math.sin(M_rad) +
-4 * e * y * Math.sin(M_rad) * Math.cos(2 * L0_rad) -
-0.5 * y * y * Math.sin(4 * L0_rad) -
-1.25 * e * e * Math.sin(2 * M_rad)
-);
-
-// Hour angle for sunrise/sunset (including atmospheric refraction)
-var latRad = latitude * Math.PI / 180;
-var zenith = 90.833; // 90° + 50' atmospheric refraction + 16' solar radius
-var cosHA = (Math.cos(zenith * Math.PI / 180) - Math.sin(latRad) * Math.sin(declination)) /
-(Math.cos(latRad) * Math.cos(declination));
-
-// Check for polar day/night
-if (cosHA > 1) {
-return {
-sunrise: i18n("sun_never_rises"),
-sunset: i18n("sun_never_rises"),
-dayLength: "0:00",
-declination: (declination * 180 / Math.PI).toFixed(2) + '°',
-polarNight: true
-};
-}
-if (cosHA < -1) {
-return {
-sunrise: i18n("sun_never_sets"),
-sunset: i18n("sun_never_sets"),
-dayLength: "24:00",
-declination: (declination * 180 / Math.PI).toFixed(2) + '°',
-polarDay: true
-};
+// Časové pásmo (název IANA, např. "Europe/Prague") podle souřadnic - knihovna tz-lookup
+function determineTimezone(latitude, longitude) {
+    var zone = tzlookup(latitude, longitude);
+    try {
+        new Intl.DateTimeFormat('en-US', {
+            timeZone: zone
+        });
+        return zone;
+    } catch (e) {
+        // Starší prohlížeče neznají některé novější názvy
+        var older = {
+            'Europe/Kyiv': 'Europe/Kiev',
+            'America/Nuuk': 'America/Godthab',
+            'America/Ciudad_Juarez': 'America/Denver'
+        };
+        if (older[zone]) return older[zone];
+        throw e;
+    }
 }
 
-var HA = Math.acos(cosHA) * 180 / Math.PI; // Hour angle in degrees
-
-// Get timezone for the location
-var timezone = determineTimezone(longitude, month);
-
-// Calculate times in solar time first
-var solarNoon = 12 - eqTime / 60; // Solar noon in solar time
-var sunriseUTC = solarNoon - HA / 15 - longitude / 15; // UTC time
-var sunsetUTC = solarNoon + HA / 15 - longitude / 15; // UTC time
-
-// Convert UTC to local time
-var sunrise = sunriseUTC + timezone;
-var sunset = sunsetUTC + timezone;
-
-// Ensure times are in 0-24 range
-while (sunrise < 0) sunrise += 24;
-while (sunrise >= 24) sunrise -= 24;
-while (sunset < 0) sunset += 24;
-while (sunset >= 24) sunset -= 24;
-
-// Calculate day length
-var dayLengthHours = HA * 2 / 15; // Hours of daylight
-var dayLengthHour = Math.floor(dayLengthHours);
-var dayLengthMin = Math.round((dayLengthHours - dayLengthHour) * 60);
-
-return {
-sunrise: formatTime(sunrise),
-sunset: formatTime(sunset),
-dayLength: formatHoursMinutes(dayLengthHour, dayLengthMin),
-declination: (declination * 180 / Math.PI).toFixed(2) + '°',
-eqTime: eqTime.toFixed(1) + ' min',
-timezone: 'UTC' + (timezone >= 0 ? '+': '') + timezone
-};
-
-} catch (error) {
-return {
-sunrise: i18n("calculation_error_short"),
-sunset: i18n("calculation_error_short"),
-dayLength: "---",
-declination: "---"
-};
+// Pásmo nastavené v zařízení
+function getDeviceTimezone() {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 }
 
+// Posun pásma proti UTC v ms pro daný okamžik, včetně letního času platného v daném roce
+var zoneFormatters = {};
+
+function getZoneOffset(zone, ms) {
+    // Před rokem 1800 se používá místní střední čas platný v roce 1800
+    var time = Math.floor(Math.max(ms, Date.UTC(1800, 0, 2)) / 1000) * 1000;
+    if (!zoneFormatters[zone]) {
+        zoneFormatters[zone] = new Intl.DateTimeFormat('en-US', {
+            timeZone: zone,
+            hourCycle: 'h23',
+            year: 'numeric',
+            month: 'numeric',
+            day: 'numeric',
+            hour: 'numeric',
+            minute: 'numeric',
+            second: 'numeric'
+        });
+    }
+    var p = {};
+    zoneFormatters[zone].formatToParts(new Date(time)).forEach(function(part) {
+        p[part.type] = parseInt(part.value, 10);
+    });
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second) - time;
 }
 
-function determineTimezone(longitude, month) {
-// Basic timezone from longitude (15° = 1 hour)
-var basicTZ = Math.round(longitude / 15);
-
-// DST logic for European rules
-var isDST = false;
-
-// European DST: last Sunday in March to last Sunday in October
-if (month > 3 && month < 10) {
-// Definitely DST (April to September)
-isDST = true;
-} else if (month === 3) {
-// March - DST starts around March 25-31 (simplified)
-isDST = true; // Could be refined to check actual date
-} else if (month === 10) {
-// October - DST ends around October 25-31 (simplified)
-isDST = false; // Could be refined to check actual date
-}
-// For months 1,2,11,12 (Jan,Feb,Nov,Dec) isDST remains false
-
-// Timezone corrections for specific regions
-if (longitude >= -10 && longitude <= 40) {
-// Europe roughly
-if (longitude >= -10 && longitude <= 5) {
-// Western Europe (UK, Portugal, western France)
-return isDST ? 1: 0; // GMT/BST
-} else if (longitude >= 5 && longitude <= 15) {
-// Central Europe (CET/CEST)
-return isDST ? 2: 1; // CET/CEST
-} else if (longitude >= 15 && longitude <= 30) {
-// Eastern Europe (EET/EEST)
-return isDST ? 3: 2; // EET/EEST
-} else {
-// Further east
-return isDST ? 4: 3;
-}
+// Platí v daném okamžiku letní čas? (posun větší než nejmenší posun v okolním roce)
+function isDaylightSaving(zone, ms) {
+    var halfYear = 182 * 86400000;
+    var offset = getZoneOffset(zone, ms);
+    return offset > getZoneOffset(zone, ms - halfYear) && offset > getZoneOffset(zone, ms + halfYear);
 }
 
-// For other regions outside Europe, use basic calculation
-return basicTZ + (isDST ? 1: 0);
+// Převod místního času (zapsaného v ms, jako by šlo o UTC) na skutečné UTC
+function localToUtc(zone, localMs) {
+    var utc = localMs - getZoneOffset(zone, localMs);
+    return localMs - getZoneOffset(zone, utc);
 }
 
-function handlePolarRegions(day, month, year, latitude, longitude) {
-// Simplified polar region handling
-var jd = getJulianDayNumber(day, month, year);
-var T = (jd - 2451545.0) / 36525.0;
-var L0 = (280.46646 + T * (36000.76983 + T * 0.0003032)) % 360;
-var M = (357.52911 + T * (35999.05029 - T * 0.0001537)) % 360;
-var C = Math.sin(M * Math.PI / 180) * 1.914602;
-var trueLon = L0 + C;
-var epsilon = 23.4393 - 0.0130 * T;
-var declination = Math.asin(Math.sin(epsilon * Math.PI / 180) * Math.sin(trueLon * Math.PI / 180));
-
-// Determine if it's polar day or night
-var isPolarDay = (latitude > 0 && declination > (90 - latitude) * Math.PI / 180) ||
-(latitude < 0 && declination < (90 + latitude) * Math.PI / 180);
-var isPolarNight = (latitude > 0 && declination < -(90 - latitude) * Math.PI / 180) ||
-(latitude < 0 && declination > -(90 + latitude) * Math.PI / 180);
-
-if (isPolarDay) {
-return {
-sunrise: i18n("sun_never_sets"),
-sunset: i18n("sun_never_sets"),
-dayLength: "24:00",
-declination: (declination * 180 / Math.PI).toFixed(2) + '°',
-polarDay: true
-};
-} else if (isPolarNight) {
-return {
-sunrise: i18n("sun_never_rises"),
-sunset: i18n("sun_never_rises"),
-dayLength: "0:00",
-declination: (declination * 180 / Math.PI).toFixed(2) + '°',
-polarNight: true
-};
-} else {
-// Use standard calculation for border cases
-return calculateSunEvents(day, month, year, latitude, longitude);
+// "UTC+1", "UTC+5:30"
+function formatOffset(offsetMs) {
+    var seconds = Math.round(Math.abs(offsetMs) / 1000);
+    var h = Math.floor(seconds / 3600);
+    var m = Math.floor(seconds / 60) % 60;
+    var s = seconds % 60;
+    return 'UTC' + (offsetMs < 0 ? '-' : '+') + h + (m || s ? ':' + pad2(m) : '') + (s ? ':' + pad2(s) : '');
 }
+
+// Místní čas HH:MM:SS; "(+1)" / "(-1)" znamená následující / předchozí den
+function formatLocalTime(ms, zone, dayMs) {
+    var local = Math.round((ms + getZoneOffset(zone, ms)) / 1000) * 1000;
+    var dayShift = Math.floor((local - dayMs) / 86400000);
+    var seconds = (local - dayMs) / 1000 - dayShift * 86400;
+    return pad2(Math.floor(seconds / 3600)) + ':' + pad2(Math.floor(seconds / 60) % 60) + ':' + pad2(seconds % 60) +
+        (dayShift ? ' (' + (dayShift > 0 ? '+' : '') + dayShift + ')' : '');
 }
 
 
-function formatTime(hours) {
-var h = Math.floor(hours);
-var mFloat = (hours - h) * 60;
-var m = Math.floor(mFloat);
-var s = Math.round((mFloat - m) * 60);
 
-// Korekce přetečení sekund
-if (s === 60) {
-s = 0;
-m++;
-}
-if (m === 60) {
-m = 0;
-h++;
-}
-if (h >= 24) h -= 24;
-if (h < 0) h += 24;
 
-return (h < 10 ? '0': '') + h + ':' +
-(m < 10 ? '0': '') + m + ':' +
-(s < 10 ? '0': '') + s;
-}
+
 
 function formatHoursMinutes(hours, minutes) {
 if (minutes >= 60) {
@@ -2163,906 +2199,228 @@ hours++; minutes -= 60;
 return (hours < 10 ? '0': '') + hours + ':' + (minutes < 10 ? '0': '') + minutes;
 }
 
-// Geocentric planet positions as seen from Earth
+// Geocentrické polohy planet (knihovna Astronomy Engine)
 function getPlanetPositions(day, month, year, hour, minute, timezone) {
-// Default values if time not provided
-if (hour === undefined) hour = 0;
-if (minute === undefined) minute = 0;
-if (timezone === undefined) timezone = 0;
+    var hours = (hour || 0) + (minute || 0) / 60 - (timezone || 0);
+    var date = new Date(getUtcMs(day, month, year, hours));
 
-// Convert to Julian Day with time
-var jd = getJulianDayNumber(day, month, year);
+    return ['Mercury', 'Venus', 'Mars', 'Jupiter', 'Saturn'].map(function(body) {
+        var isInner = body === 'Mercury' || body === 'Venus';
+        var vector = Astronomy.GeoVector(body, date, true);
+        var equator = Astronomy.EquatorFromVector(vector);
+        var elongation = Astronomy.Elongation(body, date);
 
-// Add time component (convert local time to UTC)
-var timeOffset = (hour - timezone + minute / 60.0) / 24.0;
-jd += timeOffset;
-
-var T = (jd - 2451545.0) / 36525; // Centuries since J2000
-
-// Calculate Earth's position first
-var earthLongitude = getEarthPosition(T);
-
-var planets = [];
-
-// Inner planets (Mercury, Venus) - lokalizované názvy
-var mercury = calculateInnerPlanet(i18n("planet_mercury"), T, 252.25, 149472.67, 0.387, 0.206, earthLongitude);
-planets.push(mercury);
-
-var venus = calculateInnerPlanet(i18n("planet_venus"), T, 181.98, 58517.82, 0.723, 0.007, earthLongitude);
-planets.push(venus);
-
-// Outer planets (Mars, Jupiter, Saturn) - lokalizované názvy
-var mars = calculateOuterPlanet(i18n("planet_mars"), T, 355.43, 19140.30, 1.524, 0.093, earthLongitude);
-planets.push(mars);
-
-var jupiter = calculateOuterPlanet(i18n("planet_jupiter"), T, 34.35, 3034.74, 5.203, 0.048, earthLongitude);
-planets.push(jupiter);
-
-var saturn = calculateOuterPlanet(i18n("planet_saturn"), T, 50.08, 1222.11, 9.537, 0.054, earthLongitude);
-planets.push(saturn);
-
-return planets;
-}
-
-
-function getEarthPosition(T) {
-// Earth's mean longitude
-var L = (100.464 + 35999.372 * T) % 360;
-if (L < 0) L += 360;
-
-// Earth's mean anomaly
-var M = (357.528 + 35999.050 * T) % 360;
-var M_rad = M * Math.PI / 180;
-
-// Equation of center
-var C = 1.915 * Math.sin(M_rad) + 0.020 * Math.sin(2 * M_rad);
-
-// True longitude
-var trueLongitude = (L + C) % 360;
-if (trueLongitude < 0) trueLongitude += 360;
-
-return trueLongitude;
-}
-
-function calculateInnerPlanet(name, T, L0, n, a, e, earthLong) {
-// More accurate planetary calculations
-var planetConstants = getPlanetConstants(name);
-
-// Mean longitude with higher precision
-var L = (planetConstants.L0 + planetConstants.n * T + planetConstants.n2 * T * T) % 360;
-if (L < 0) L += 360;
-
-// Mean anomaly
-var M = (planetConstants.M0 + planetConstants.M1 * T) % 360;
-var M_rad = M * Math.PI / 180;
-
-// Equation of center (simplified)
-var C = planetConstants.e * Math.sin(M_rad) * (180 / Math.PI);
-
-// True longitude
-var trueLong = (L + C) % 360;
-if (trueLong < 0) trueLong += 360;
-
-// Calculate elongation from Sun (as seen from Earth)
-var elongation = Math.abs(trueLong - earthLong);
-if (elongation > 180) elongation = 360 - elongation;
-
-// More accurate geocentric position
-var geocentricLong = calculateGeocentricPosition(trueLong, earthLong, a, true);
-
-var visibility = getAdvancedVisibility(name, elongation, trueLong, earthLong);
-var constellation = getConstellation(geocentricLong);
-var magnitude = calculateMagnitude(name, elongation, a);
-
-return {
-name: name,
-position: geocentricLong.toFixed(1) + "° (" + i18n("geocentric_longitude") + ")",
-elongation: elongation.toFixed(1) + "° " + i18n("from_sun"),
-visibility: visibility,
-constellation: constellation,
-magnitude: magnitude,
-type: i18n("inner_planet")
-};
-}
-function getPlanetConstants(name) {
-// Převést lokalizovaný název na anglický klíč
-var planetKey = getPlanetKey(name);
-
-var constants = {
-"mercury": {
-L0: 252.25084,
-n: 149472.67486,
-n2: -0.00000536,
-M0: 174.79252,
-M1: 149472.51529,
-e: 0.20563175
-},
-"venus": {
-L0: 181.97973,
-n: 58517.81539,
-n2: 0.00000165,
-M0: 50.44675,
-M1: 58517.81538,
-e: 0.00677192
-}
-};
-return constants[planetKey] || constants["mercury"];
-}
-
-function getOuterPlanetConstants(name) {
-var planetKey = getPlanetKey(name);
-
-var constants = {
-"mars": {
-L0: 355.43299,
-n: 19140.29934,
-n2: 0.00000261,
-M0: 319.51913,
-M1: 19139.85475,
-e: 0.09341233
-},
-"jupiter": {
-L0: 34.35148,
-n: 3034.74612,
-n2: -0.00008501,
-M0: 225.32833,
-M1: 3034.69202,
-e: 0.04849485
-},
-"saturn": {
-L0: 50.07571,
-n: 1222.11494,
-n2: 0.00025899,
-M0: 175.46622,
-M1: 1221.55147,
-e: 0.05554814
-}
-};
-return constants[planetKey] || constants["mars"];
-}
-
-
-// Definice funkce getPlanetKey
-function getPlanetKey(localizedName) {
-// Mapování lokalizovaných názvů na anglické klíče
-var planetMap = {};
-
-// Bezpečná kontrola i18n připravenosti
-if (window.i18nReady) {
-planetMap[i18n("planet_mercury")] = "mercury";
-planetMap[i18n("planet_venus")] = "venus";
-planetMap[i18n("planet_mars")] = "mars";
-planetMap[i18n("planet_jupiter")] = "jupiter";
-planetMap[i18n("planet_saturn")] = "saturn";
-} else {
-// Fallback názvy když i18n není připravený
-planetMap["Merkur"] = "mercury";
-planetMap["Venuše"] = "venus";
-planetMap["Mars"] = "mars";
-planetMap["Jupiter"] = "jupiter";
-planetMap["Saturn"] = "saturn";
-}
-
-return planetMap[localizedName] || "mercury";
-
+        return {
+            name: i18n("planet_" + body.toLowerCase()),
+            position: (Math.round(Astronomy.Ecliptic(vector).elon * 10) / 10 % 360).toFixed(1) + "° (" + i18n("geocentric_longitude") + ")",
+            elongation: elongation.elongation.toFixed(1) + "° " + i18n("from_sun"),
+            visibility: getPlanetVisibility(isInner, elongation.elongation, elongation.visibility),
+            constellation: getConstellation(Astronomy.Constellation(equator.ra, equator.dec).name),
+            magnitude: Astronomy.Illumination(body, date).mag.toFixed(1) + " mag",
+            type: i18n(isInner ? "inner_planet" : "outer_planet")
+        };
+    });
 }
 
 
 
-function calculateGeocentricPosition(planetLong, earthLong, planetDist, isInner) {
-// Simplified geometric calculation
-if (isInner) {
-// For inner planets, account for viewing angle from Earth
-var phase = (planetLong - earthLong + 360) % 360;
-return phase;
-} else {
-// For outer planets, direct geocentric longitude
-return planetLong;
-}
-}
 
-function getAdvancedVisibility(name, elongation, planetLong, earthLong) {
-if (name === "Merkur" || name === "Venuše") {
-if (elongation < 10) return i18n("planet_invisible_too_close");
-if (elongation > 15 && elongation < 30) {
-var phase = (planetLong - earthLong + 360) % 360;
-if (phase > 180) return i18n("planet_morning_visibility");
-else return i18n("planet_evening_visibility");
-}
-if (elongation >= 30) return i18n("planet_maximum_visibility");
-return i18n("planet_poorly_visible");
-} else {
-// Outer planets
-if (elongation < 30) return i18n("planet_opposition_ideal");
-if (elongation < 90) return i18n("planet_visible_all_night");
-if (elongation < 150) return i18n("planet_visible_evening_morning");
-return i18n("planet_close_to_sun");
-}
+
+
+
+
+
+
+
+
+
+
+
+
+// Viditelnost podle úhlové vzdálenosti od Slunce; side = 'morning' | 'evening'
+function getPlanetVisibility(isInner, elongation, side) {
+    if (elongation < 10) return i18n(isInner ? "planet_invisible_too_close" : "planet_close_to_sun");
+    if (!isInner && elongation > 165) return i18n("planet_opposition_ideal");
+    if (!isInner && elongation > 120) return i18n("planet_visible_all_night");
+    return i18n(side === 'morning' ? "planet_morning_visibility" : "planet_evening_visibility");
 }
 
 
-function calculateMagnitude(name, elongation, distance) {
-// More accurate magnitude calculation
-var baseMag = {};
 
-// Lokalizované názvy planet pomocí getPlanetKey
-var planetKey = getPlanetKey(name);
-var baseMagValues = {
-"mercury": -0.4,
-"venus": -4.0,
-"mars": -2.0,
-"jupiter": -2.5,
-"saturn": 0.0
+
+
+
+
+// Přeložený název skutečného souhvězdí (hranice IAU); vzácná souhvězdí bez překladu zůstanou latinsky
+function getConstellation(latinName) {
+    var keys = {
+        Aries: 'aries',
+        Taurus: 'taurus',
+        Gemini: 'gemini',
+        Cancer: 'cancer',
+        Leo: 'leo',
+        Virgo: 'virgo',
+        Libra: 'libra',
+        Scorpius: 'scorpio',
+        Ophiuchus: 'ophiuchus',
+        Sagittarius: 'sagittarius',
+        Capricornus: 'capricorn',
+        Aquarius: 'aquarius',
+        Pisces: 'pisces',
+        Cetus: 'cetus',
+        Orion: 'orion',
+        Sextans: 'sextans'
+    };
+    return keys[latinName] ? i18n('constellation_' + keys[latinName]) : latinName;
+}
+
+// Oblasti viditelnosti zatmění 2020-2030; klíčem je datum maxima v UTC
+var eclipseVisibility = {
+    '10.1.2020': 'eclipse_visible_europe_africa_asia',
+    '5.6.2020': 'eclipse_penumbral_europe_africa_asia_australia',
+    '21.6.2020': 'eclipse_annular_africa_asia',
+    '5.7.2020': 'eclipse_penumbral_america_sw_europe',
+    '30.11.2020': 'eclipse_penumbral_asia_australia_pacific_america',
+    '14.12.2020': 'eclipse_total_chile_argentina',
+    '26.5.2021': 'eclipse_total_pacific_america_asia',
+    '10.6.2021': 'eclipse_annular_northern_regions',
+    '19.11.2021': 'eclipse_partial_america_ne_asia',
+    '4.12.2021': 'eclipse_total_antarctica',
+    '30.4.2022': 'eclipse_partial_se_pacific',
+    '16.5.2022': 'eclipse_total_america_europe_africa',
+    '25.10.2022': 'eclipse_partial_europe_ne_africa_asia',
+    '8.11.2022': 'eclipse_total_asia_australia_pacific_america',
+    '20.4.2023': 'eclipse_hybrid_se_asia_australia',
+    '5.5.2023': 'eclipse_penumbral_africa_asia_australia',
+    '14.10.2023': 'eclipse_annular_america',
+    '28.10.2023': 'eclipse_partial_europe_asia_australia_africa',
+    '25.3.2024': 'eclipse_penumbral_america',
+    '8.4.2024': 'eclipse_total_north_america',
+    '18.9.2024': 'eclipse_partial_america_europe_africa',
+    '2.10.2024': 'eclipse_annular_pacific_south_america',
+    '14.3.2025': 'eclipse_total_america_west_europe',
+    '29.3.2025': 'eclipse_partial_europe_nw_africa_arctic',
+    '7.9.2025': 'eclipse_total_europe_africa_asia_australia',
+    '21.9.2025': 'eclipse_partial_pacific_antarctica',
+    '17.2.2026': 'eclipse_annular_antarctica_southern',
+    '3.3.2026': 'eclipse_total_east_asia_australia_pacific_america',
+    '12.8.2026': 'eclipse_total_greenland_iceland_spain_russia',
+    '28.8.2026': 'eclipse_partial_america_europe_africa',
+    '6.2.2027': 'eclipse_annular_south_pacific_chile_argentina',
+    '20.2.2027': 'eclipse_penumbral_america_europe_africa_asia',
+    '18.7.2027': 'eclipse_penumbral_asia_australia_pacific',
+    '2.8.2027': 'eclipse_total_atlantic_spain_africa_asia',
+    '17.8.2027': 'eclipse_penumbral_pacific_america',
+    '12.1.2028': 'eclipse_partial_america_europe_africa',
+    '26.1.2028': 'eclipse_annular_ecuador_brazil_spain_portugal',
+    '6.7.2028': 'eclipse_partial_europe_africa_asia_australia',
+    '22.7.2028': 'eclipse_total_indian_ocean_australia_nz',
+    '31.12.2028': 'eclipse_total_europe_africa_asia_australia',
+    '14.1.2029': 'eclipse_partial_north_central_america',
+    '12.6.2029': 'eclipse_partial_arctic',
+    '26.6.2029': 'eclipse_total_america_europe_africa',
+    '11.7.2029': 'eclipse_partial_chile_argentina',
+    '5.12.2029': 'eclipse_partial_chile_argentina_antarctica',
+    '20.12.2029': 'eclipse_total_america_europe_africa_asia',
+    '1.6.2030': 'eclipse_annular_algeria_tunisia_greece_turkey_russia',
+    '15.6.2030': 'eclipse_partial_europe_africa_asia_australia',
+    '25.11.2030': 'eclipse_total_southern_africa_australia',
+    '9.12.2030': 'eclipse_penumbral_america_europe_africa_asia'
 };
 
-var mag = baseMagValues[planetKey];
-if (mag === undefined) mag = 5.0; // fallback for unknown planets
-
-// Adjust for distance and phase (simplified)
-if (distance && !isNaN(distance)) {
-mag += Math.log10(distance) * 2.5; // distance modulus approximation
-}
-
-// Phase effect (opposition effect for outer planets)
-if (elongation < 30) {
-mag -= 0.3; // Opposition surge
-} else if (elongation > 150) {
-mag += 0.5; // Worse visibility when close to Sun
-}
-
-return mag.toFixed(1) + " mag";
-}
-
-
-function calculateOuterPlanet(name, T, L0, n, a, e, earthLong) {
-// More accurate planetary calculations
-var planetConstants = getOuterPlanetConstants(name);
-
-// Mean longitude with higher precision
-var L = (planetConstants.L0 + planetConstants.n * T + planetConstants.n2 * T * T) % 360;
-if (L < 0) L += 360;
-
-// Mean anomaly
-var M = (planetConstants.M0 + planetConstants.M1 * T) % 360;
-var M_rad = M * Math.PI / 180;
-
-// Equation of center (simplified)
-var C = planetConstants.e * Math.sin(M_rad) * (180 / Math.PI);
-
-// True longitude
-var trueLong = (L + C) % 360;
-if (trueLong < 0) trueLong += 360;
-
-// Calculate elongation from Sun (as seen from Earth)
-var elongation = Math.abs(trueLong - earthLong);
-if (elongation > 180) elongation = 360 - elongation;
-
-// Geocentric position (for outer planets, approximately same as heliocentric)
-var geocentricLong = trueLong;
-
-var visibility = getAdvancedVisibility(name, elongation, trueLong, earthLong);
-var constellation = getConstellation(geocentricLong);
-var magnitude = calculateMagnitude(name, elongation, a);
-
-return {
-name: name,
-position: geocentricLong.toFixed(1) + "° (" + i18n("geocentric_longitude") + ")",
-elongation: elongation.toFixed(1) + "° " + i18n("from_sun"),
-visibility: visibility,
-constellation: constellation,
-magnitude: magnitude,
-type: i18n("outer_planet")
-};
-}
-
-// Optimalizovaná funkce getConstellations
-function getConstellation(longitude) {
-var constellations = [{
-start: 0,
-end: 30,
-name: i18n("constellation_aries")},
-{
-start: 30,
-end: 60,
-name: i18n("constellation_taurus")},
-{
-start: 60,
-end: 90,
-name: i18n("constellation_gemini")},
-{
-start: 90,
-end: 120,
-name: i18n("constellation_cancer")},
-{
-start: 120,
-end: 150,
-name: i18n("constellation_leo")},
-{
-start: 150,
-end: 180,
-name: i18n("constellation_virgo")},
-{
-start: 180,
-end: 210,
-name: i18n("constellation_libra")},
-{
-start: 210,
-end: 240,
-name: i18n("constellation_scorpio")},
-{
-start: 240,
-end: 270,
-name: i18n("constellation_sagittarius")},
-{
-start: 270,
-end: 300,
-name: i18n("constellation_capricorn")},
-{
-start: 300,
-end: 330,
-name: i18n("constellation_aquarius")},
-{
-start: 330,
-end: 360,
-name: i18n("constellation_pisces")}];
-
-for (var i = 0; i < constellations.length; i++) {
-if (longitude >= constellations[i].start && longitude < constellations[i].end) {
-return constellations[i].name;
-}
-}
-return i18n("constellation_pisces");
-}
-
-// Corrected eclipse calculations using real astronomical data
+// Všechna zatmění v roce, vypočtená knihovnou Astronomy Engine a seřazená podle času
 function getEclipses(year) {
-var eclipses = [];
+    var start = getUtcMs(1, 1, year, 0);
+    var end = getUtcMs(1, 1, year + 1, 0);
+    var found = [];
 
-// Database of real eclipse data for accurate years (2020-2030)
-var knownEclipses = {
-2020: [{
-type: i18n("eclipse_lunar"),
-date: "10.1.2020",
-visibility: i18n("eclipse_visible_europe_africa_asia")
-},
-{
-type: i18n("eclipse_solar"),
-date: "21.6.2020",
-visibility: i18n("eclipse_annular_africa_asia")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "5.7.2020",
-visibility: i18n("eclipse_penumbral_america_sw_europe")
-},
-{
-type: i18n("eclipse_solar"),
-date: "14.12.2020",
-visibility: i18n("eclipse_total_chile_argentina")
-}],
-2021: [{
-type: i18n("eclipse_solar"),
-date: "10.6.2021",
-visibility: i18n("eclipse_annular_northern_regions")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "26.5.2021",
-visibility: i18n("eclipse_total_pacific_america_asia")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "19.11.2021",
-visibility: i18n("eclipse_partial_america_ne_asia")
-},
-{
-type: i18n("eclipse_solar"),
-date: "4.12.2021",
-visibility: i18n("eclipse_total_antarctica")
-}],
-2022: [{
-type: i18n("eclipse_solar"),
-date: "30.4.2022",
-visibility: i18n("eclipse_partial_se_pacific")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "16.5.2022",
-visibility: i18n("eclipse_total_america_europe_africa")
-},
-{
-type: i18n("eclipse_solar"),
-date: "25.10.2022",
-visibility: i18n("eclipse_partial_europe_ne_africa_asia")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "8.11.2022",
-visibility: i18n("eclipse_total_asia_australia_pacific_america")
-}],
-2023: [{
-type: i18n("eclipse_solar"),
-date: "20.4.2023",
-visibility: i18n("eclipse_hybrid_se_asia_australia")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "5.5.2023",
-visibility: i18n("eclipse_penumbral_africa_asia_australia")
-},
-{
-type: i18n("eclipse_solar"),
-date: "14.10.2023",
-visibility: i18n("eclipse_annular_america")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "28.10.2023",
-visibility: i18n("eclipse_partial_europe_asia_australia_africa")
-}],
-2024: [{
-type: i18n("eclipse_lunar"),
-date: "25.3.2024",
-visibility: i18n("eclipse_penumbral_america")
-},
-{
-type: i18n("eclipse_solar"),
-date: "8.4.2024",
-visibility: i18n("eclipse_total_north_america")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "18.9.2024",
-visibility: i18n("eclipse_partial_america_europe_africa")
-},
-{
-type: i18n("eclipse_solar"),
-date: "2.10.2024",
-visibility: i18n("eclipse_annular_pacific_south_america")
-}],
-2025: [{
-type: i18n("eclipse_lunar"),
-date: "14.3.2025",
-visibility: i18n("eclipse_total_america_west_europe")
-},
-{
-type: i18n("eclipse_solar"),
-date: "29.3.2025",
-visibility: i18n("eclipse_partial_europe_nw_africa_arctic")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "7.9.2025",
-visibility: i18n("eclipse_total_europe_africa_asia_australia")
-},
-{
-type: i18n("eclipse_solar"),
-date: "21.9.2025",
-visibility: i18n("eclipse_partial_pacific_antarctica")
-}],
-2026: [{
-type: i18n("eclipse_solar"),
-date: "17.2.2026",
-visibility: i18n("eclipse_annular_antarctica_southern")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "3.3.2026",
-visibility: i18n("eclipse_total_east_asia_australia_pacific_america")
-},
-{
-type: i18n("eclipse_solar"),
-date: "12.8.2026",
-visibility: i18n("eclipse_total_greenland_iceland_spain_russia")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "28.8.2026",
-visibility: i18n("eclipse_partial_east_pacific_america_west_africa")
-}],
-2027: [{
-type: i18n("eclipse_solar"),
-date: "6.2.2027",
-visibility: i18n("eclipse_annular_south_pacific_chile_argentina")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "21.2.2027",
-visibility: i18n("eclipse_penumbral_america_europe_africa_asia")
-},
-{
-type: i18n("eclipse_solar"),
-date: "2.8.2027",
-visibility: i18n("eclipse_total_atlantic_spain_africa_asia")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "17.8.2027",
-visibility: i18n("eclipse_penumbral_asia_australia_pacific")
-}],
-2028: [{
-type: i18n("eclipse_solar"),
-date: "26.1.2028",
-visibility: i18n("eclipse_annular_ecuador_brazil_spain_portugal")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "12.7.2028",
-visibility: i18n("eclipse_partial_europe_africa_west_asia")
-},
-{
-type: i18n("eclipse_solar"),
-date: "22.7.2028",
-visibility: i18n("eclipse_total_indian_ocean_australia_nz")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "6.1.2029",
-visibility: i18n("eclipse_total_east_pacific_america_west_europe")
-}],
-2029: [{
-type: i18n("eclipse_lunar"),
-date: "6.1.2029",
-visibility: i18n("eclipse_total_america_europe")
-},
-{
-type: i18n("eclipse_solar"),
-date: "14.6.2029",
-visibility: i18n("eclipse_partial_arctic")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "31.12.2029",
-visibility: i18n("eclipse_total_europe_africa_asia_australia")
-}],
-2030: [{
-type: i18n("eclipse_solar"),
-date: "1.6.2030",
-visibility: i18n("eclipse_annular_algeria_tunisia_greece_turkey_russia")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "15.6.2030",
-visibility: i18n("eclipse_partial_europe_africa_asia_australia")
-},
-{
-type: i18n("eclipse_solar"),
-date: "25.11.2030",
-visibility: i18n("eclipse_partial_south_africa_antarctica")
-},
-{
-type: i18n("eclipse_lunar"),
-date: "9.12.2030",
-visibility: i18n("eclipse_penumbral_europe_asia_australia_pacific")
-}]
-};
+    function add(eclipse, isSolar) {
+        var ms = Math.round(eclipse.peak.date.getTime() / 60000) * 60000;
+        var date = formatDate(getDateFromMs(ms));
+        var time = new Date(ms);
+        var item = {
+            ms: ms,
+            type: i18n(isSolar ? "eclipse_solar" : "eclipse_lunar"),
+            kind: i18n("eclipse_kind_" + eclipse.kind),
+            date: date,
+            time: pad2(time.getUTCHours()) + ':' + pad2(time.getUTCMinutes())
+        };
+        if (eclipseVisibility[date]) {
+            // Popis oblasti už druh zatmění obsahuje
+            item.visibility = i18n(eclipseVisibility[date]);
+        } else if (isSolar && eclipse.latitude !== undefined) {
+            item.place = i18n("coordinates", {
+                lat: eclipse.latitude.toFixed(1),
+                lon: eclipse.longitude.toFixed(1)
+            });
+        }
+        found.push(item);
+    }
 
-// If we have exact data, use it
-if (knownEclipses[year]) {
-return knownEclipses[year];
-}
+    var lunar = Astronomy.SearchLunarEclipse(new Date(start));
+    while (lunar.peak.date.getTime() < end) {
+        add(lunar, false);
+        lunar = Astronomy.NextLunarEclipse(lunar.peak);
+    }
+    var solar = Astronomy.SearchGlobalSolarEclipse(new Date(start));
+    while (solar.peak.date.getTime() < end) {
+        add(solar, true);
+        solar = Astronomy.NextGlobalSolarEclipse(solar.peak);
+    }
 
-// For other years, use simplified Saros cycle approximation
-return calculateEclipsesUsingSaros(year);
+    found.sort(function(a, b) {
+        return a.ms - b.ms;
+    });
+    return found;
 }
 
 
-function calculateEclipsesUsingSaros(year) {
-var eclipses = [];
-
-// Reference eclipses from known Saros series
-var sarosReferences = [
-// Saros 136 - major solar eclipse series
-{
-type: i18n("eclipse_solar"),
-referenceYear: 2017,
-referenceMonth: 8,
-referenceDay: 21,
-sarosNumber: 136,
-nextYears: [2035,
-2053,
-2071]
-},
-
-// Saros 142 - active solar series
-{
-type: i18n("eclipse_solar"),
-referenceYear: 2023,
-referenceMonth: 4,
-referenceDay: 20,
-sarosNumber: 142,
-nextYears: [2041,
-2059,
-2077]
-},
-
-// Saros 131 - lunar eclipse series
-{
-type: i18n("eclipse_lunar"),
-referenceYear: 2018,
-referenceMonth: 1,
-referenceDay: 31,
-sarosNumber: 131,
-nextYears: [2036,
-2054,
-2072]
-},
-
-// Saros 134 - lunar eclipse series
-{
-type: i18n("eclipse_lunar"),
-referenceYear: 2021,
-referenceMonth: 5,
-referenceDay: 26,
-sarosNumber: 134,
-nextYears: [2039,
-2057,
-2075]
-}];
-
-var sarosPeriod = 18.031; // Saros cycle in years (more precise than 18)
-var currentYear = new Date().getFullYear();
-
-for (var i = 0; i < sarosReferences.length; i++) {
-var ref = sarosReferences[i];
-var yearsSinceReference = year - ref.referenceYear;
-
-// Check if this year should have an eclipse from this Saros series
-var cyclesFromReference = yearsSinceReference / sarosPeriod;
-var isCloseToSarosCycle = Math.abs(cyclesFromReference - Math.round(cyclesFromReference)) < 0.1;
-
-if (isCloseToSarosCycle && Math.abs(yearsSinceReference) <= 200) {
-// Calculate approximate date using Saros shift
-var monthShift = Math.round(cyclesFromReference * 0.37); // Small monthly shift over time
-var dayShift = Math.round(cyclesFromReference * 11 * 0.33); // ~11 days per Saros
-
-var newMonth = ref.referenceMonth + monthShift;
-var newDay = ref.referenceDay + dayShift;
-
-// Normalize month and day
-while (newMonth > 12) {
-newMonth -= 12;
-}
-while (newMonth < 1) {
-newMonth += 12;
-}
-while (newDay > 31) {
-newDay -= 30;
-}
-while (newDay < 1) {
-newDay += 30;
-}
-
-// Determine visibility based on geographical shift
-var longitude = (cyclesFromReference * 120) % 360; // 120° shift per Saros
-var visibility = getVisibilityFromLongitude(longitude, ref.type);
-
-eclipses.push({
-type: ref.type,
-date: newDay + "." + newMonth + "." + year,
-visibility: visibility,
-sarosInfo: i18n("saros_cycle_info", {
-sarosNumber: ref.sarosNumber,
-cycle: Math.round(cyclesFromReference)
-})
-});
-}
-}
-
-// If no eclipses found through Saros, add statistical approximation
-if (eclipses.length === 0) {
-eclipses = getStatisticalEclipses(year);
-}
-
-// Sort by date
-eclipses.sort(function(a, b) {
-var dateA = new Date(a.date.split('.').reverse().join('-'));
-var dateB = new Date(b.date.split('.').reverse().join('-'));
-return dateA - dateB;
-});
-
-return eclipses;
-}
 
 
-function getVisibilityFromLongitude(longitude, type) {
-var visibilityRegions = {
-solar: [
-"Severní Amerika",
-"Jižní Amerika",
-"Evropa",
-"Afrika",
-"Asie",
-"Austrálie",
-"Pacifik",
-"Atlantik",
-"Arktida",
-"Antarktida"
-],
-lunar: [
-"Celá noční hemisféra",
-"Amerika a západní Evropa",
-"Evropa, Afrika, Asie",
-"Asie, Austrálie, Pacifik",
-"Amerika",
-"Evropa a Afrika"
-]
-};
-
-var regions = type === "Sluneční" ? visibilityRegions.solar: visibilityRegions.lunar;
-var index = Math.floor(longitude / 60) % regions.length;
-
-return regions[index];
-}
 
 
-function getStatisticalEclipses(year) {
-// Fallback statistical method for distant years
-var eclipses = [];
 
-// On average, there are 2-3 solar and 2-3 lunar eclipses per year
-var numSolar = 2;
-var numLunar = 2;
 
-// Generate eclipses based on eclipse seasons (roughly every 6 months)
-var eclipseSeasons = [{
-month: 2 + (year % 3),
-type: i18n("eclipse_solar")
-},
-{
-month: 5 + (year % 2),
-type: i18n("eclipse_lunar")
-},
-{
-month: 8 + (year % 3),
-type: i18n("eclipse_solar")
-},
-{
-month: 11 + (year % 2),
-type: i18n("eclipse_lunar")
-}];
 
-for (var i = 0; i < eclipseSeasons.length && i < 4; i++) {
-var season = eclipseSeasons[i];
-var day = 15 + ((year * 7 + i * 3) % 15) - 7; // Varies between 8-22
-
-if (day < 1) day = 1;
-if (day > 28) day = 28;
-
-eclipses.push({
-type: season.type,
-date: day + "." + season.month + "." + year,
-visibility: i18n("eclipse_statistical_calculation"),
-note: i18n("eclipse_distant_year_approximation")
-});
-}
-
-return eclipses;
-}
 
 
 
 // Corrected Sidereal time calculation with improved timezone handling
 
-function getSiderealTime(day, month, year, hour, minute, longitude, dstOffset) {
-if (dstOffset === undefined) dstOffset = 0;
+// Hvězdný čas. zone = 'auto' (pásmo zařízení pro zadané datum) nebo posun proti UTC v hodinách
+function getSiderealTime(day, month, year, hour, minute, longitude, zone) {
+    var localMs = getUtcMs(day, month, year, hour + minute / 60);
+    var utcMs;
+    if (zone === undefined || zone === 'auto') {
+        utcMs = localToUtc(getDeviceTimezone(), localMs);
+    } else {
+        utcMs = localMs - parseFloat(zone) * 3600000;
+    }
 
-// Calculate standard timezone from longitude (15° = 1 hour)
-var baseTimezone = Math.round(longitude / 15);
+    // Greenwich Mean Sidereal Time (USNO)
+    var days = utcMs / 86400000 + 2440587.5 - 2451545.0;
+    var T = days / 36525;
+    var GMST = (18.697374558 + 24.06570982441908 * days + 0.000026 * T * T) % 24;
+    if (GMST < 0) GMST += 24;
 
-// Apply DST offset
-var totalTimezone = baseTimezone + dstOffset;
+    // Local Sidereal Time (add longitude in hours)
+    var LST = (GMST + longitude / 15 + 24) % 24;
 
-// Convert local time to UTC
-var utcHour = hour - totalTimezone;
-var utcMinute = minute;
+    function format(hours) {
+        var s = Math.round(hours * 3600) % 86400;
+        return Math.floor(s / 3600) + ':' + pad2(Math.floor(s / 60) % 60) + ':' + pad2(s % 60);
+    }
 
-// Handle day overflow/underflow when converting to UTC
-var utcDay = day;
-var utcMonth = month;
-var utcYear = year;
-
-if (utcHour < 0) {
-utcHour += 24;
-utcDay--;
-if (utcDay < 1) {
-utcMonth--;
-if (utcMonth < 1) {
-utcMonth = 12;
-utcYear--;
-}
-var daysInPrevMonth = [31,
-isLeapYear(utcYear) ? 29: 28,
-31,
-30,
-31,
-30,
-31,
-31,
-30,
-31,
-30,
-31];
-utcDay = daysInPrevMonth[utcMonth - 1];
-}
-} else if (utcHour >= 24) {
-utcHour -= 24;
-utcDay++;
-var daysInMonth = [31,
-isLeapYear(utcYear) ? 29: 28,
-31,
-30,
-31,
-30,
-31,
-31,
-30,
-31,
-30,
-31];
-if (utcDay > daysInMonth[utcMonth - 1]) {
-utcDay = 1;
-utcMonth++;
-if (utcMonth > 12) {
-utcMonth = 1;
-utcYear++;
-}
-}
-}
-
-// USNO Algorithm for Greenwich Mean Sidereal Time
-var jd0 = Math.floor(getJulianDayNumber(utcDay, utcMonth, utcYear)) + 0.5; // Midnight JD
-var H = utcHour + utcMinute / 60.0; // Hours since midnight UTC
-var DUT = jd0 - 2451545.0; // Days since J2000.0 epoch
-var T = DUT / 36525; // Centuries since J2000.0
-
-// Greenwich Mean Sidereal Time (USNO formula)
-var GMST = 6.697375 + 0.065709824279 * DUT + 1.0027379 * H + 0.0000258 * T * T;
-GMST = GMST % 24;
-if (GMST < 0) GMST += 24;
-
-// Local Sidereal Time (add longitude in hours)
-var LST = GMST + longitude / 15;
-LST = LST % 24;
-if (LST < 0) LST += 24;
-
-// Convert GMST to h:m:s format
-var gstH = Math.floor(GMST);
-var gstM = Math.floor((GMST - gstH) * 60);
-var gstS = Math.round(((GMST - gstH) * 60 - gstM) * 60);
-
-if (gstS >= 60) {
-gstM++; gstS = 0;
-}
-if (gstM >= 60) {
-gstH++; gstM = 0;
-}
-
-// Convert LST to h:m:s format
-var lstH = Math.floor(LST);
-var lstM = Math.floor((LST - lstH) * 60);
-var lstS = Math.round(((LST - lstH) * 60 - lstM) * 60);
-
-if (lstS >= 60) {
-lstM++; lstS = 0;
-}
-if (lstM >= 60) {
-lstH++; lstM = 0;
-}
-
-// Create timezone description
-var timezoneDesc = "UTC" + (totalTimezone >= 0 ? "+": "") + totalTimezone;
-if (dstOffset > 0) {
-timezoneDesc += " (" + i18n("sidereal_dst_note") + ")";
-}
-
-return {
-gst: gstH + ":" + (gstM < 10 ? '0': '') + gstM + ":" + (gstS < 10 ? '0': '') + gstS,
-lst: lstH + ":" + (lstM < 10 ? '0': '') + lstM + ":" + (lstS < 10 ? '0': '') + lstS,
-lstDegrees: (LST * 15).toFixed(2) + "°",
-timezone: timezoneDesc,
-utcTime: (utcHour < 10 ? '0': '') + utcHour + ":" + (utcMinute < 10 ? '0': '') + utcMinute
-};
+    var utc = new Date(Math.round(utcMs / 60000) * 60000);
+    var utcDate = getDateFromMs(utc.getTime());
+    return {
+        gst: format(GMST),
+        lst: format(LST),
+        lstDegrees: (LST * 15).toFixed(2) + "°",
+        timezone: formatOffset(localMs - utcMs),
+        utcTime: pad2(utc.getUTCHours()) + ':' + pad2(utc.getUTCMinutes()) +
+            (utcDate.day !== day ? ' (' + formatDate(utcDate) + ')' : '')
+    };
 }
 
 
@@ -3185,51 +2543,32 @@ showResult(i18n("year_finder_no_results"));
 300);
 }
 function calculateConverter() {
-var dateStr = document.getElementById('converterDate').value.trim();
-var type = document.getElementById('converterType').value;
+    var dateStr = document.getElementById('converterDate').value.trim();
+    var type = document.getElementById('converterType').value;
 
-if (!dateStr) {
-showError(i18n("enter_date"));
-return;
-}
+    if (!dateStr) {
+        showError(i18n("enter_date"));
+        return;
+    }
 
-var parsed = parseDate(dateStr);
-if (!parsed) {
-showError(i18n("invalid_date_format_short"));
-return;
-}
+    var fromJulian = type !== 'gregorian';
+    var parsed = readDate(dateStr, fromJulian ? 'julian' : 'gregorian');
+    if (!parsed) return;
 
-showLoading();
-setTimeout(function() {
-var result = '';
-if (type === 'gregorian') {
-// Gregoriánský → Juliánský
-var julianDay = getJulianDayNumber(parsed.day, parsed.month, parsed.year);
-var julianDate = getDateFromJulianDay(julianDay, true);
-var julianJDN = getJulianDayNumber(parsed.day, parsed.month, parsed.year, true);
-var rozdil = julianDay - julianJDN;
+    runCalculation(function() {
+        var jdn = getJulianDayNumber(parsed.day, parsed.month, parsed.year, fromJulian);
+        var converted = getDateFromJulianDay(jdn, !fromJulian);
+        var difference = getJulianDayNumber(parsed.day, parsed.month, parsed.year, false) -
+            getJulianDayNumber(parsed.day, parsed.month, parsed.year, true);
+        var fromLabel = i18n(fromJulian ? "converter_julian_label" : "converter_gregorian_label");
+        var toLabel = i18n(fromJulian ? "converter_gregorian_label" : "converter_julian_label");
 
-result = '<strong>' + i18n("converter_gregorian_label") + '</strong> ' + parsed.day + '.' + parsed.month + '.' + parsed.year +
-'<br><strong>' + i18n("converter_julian_label") + '</strong> ' + julianDate.day + '.' + julianDate.month + '.' + julianDate.year +
-'<br><small>' + i18n("converter_difference", {
-days: rozdil
-}) + '</small>';
-} else {
-// Juliánský → Gregoriánský
-var julianDay = getJulianDayNumber(parsed.day, parsed.month, parsed.year, true);
-var gregorianDate = getDateFromJulianDay(julianDay, false);
-var gregJDN = getJulianDayNumber(parsed.day, parsed.month, parsed.year);
-var rozdil = gregJDN - julianDay;
-
-result = '<strong>' + i18n("converter_julian_label") + '</strong> ' + parsed.day + '.' + parsed.month + '.' + parsed.year +
-'<br><strong>' + i18n("converter_gregorian_label") + '</strong> ' + gregorianDate.day + '.' + gregorianDate.month + '.' + gregorianDate.year +
-'<br><small>' + i18n("converter_difference", {
-days: rozdil
-}) + '</small>';
-}
-showResult(result);
-},
-300);
+        return '<strong>' + fromLabel + '</strong> ' + formatDate(parsed) +
+            '<br><strong>' + toLabel + '</strong> ' + formatDate(converted) +
+            '<br><small>' + i18n("converter_difference", {
+                days: difference
+            }) + '</small>';
+    });
 }
 
 
@@ -3265,265 +2604,186 @@ showResult(result);
 }, 300);
 }
 
-// Optimalizovaná funkce calculateMoonPhase
 function calculateMoonPhase() {
-var dateStr = document.getElementById('moonDate').value.trim();
+    var dateStr = document.getElementById('moonDate').value.trim();
 
-if (!dateStr) {
-showError(i18n("enter_date"));
-return;
-}
+    if (!dateStr) {
+        showError(i18n("enter_date"));
+        return;
+    }
 
-var parsed = parseDate(dateStr);
-if (!parsed) {
-showError(i18n("invalid_date_format_short"));
-return;
-}
+    var parsed = readDate(dateStr);
+    if (!parsed) return;
 
-showLoading();
-setTimeout(function() {
-var moonAge = getMoonAge(parsed.day, parsed.month, parsed.year);
-var phase = getMoonPhase(moonAge);
-var emoji = getMoonEmoji(moonAge);
-var illumination = Math.abs(Math.cos((moonAge / 29.53058867) * 2 * Math.PI - Math.PI)) * 100;
+    runCalculation(function() {
+        var moon = getMoonInfo(parsed.day, parsed.month, parsed.year);
 
-var result = '<strong>' + parsed.day + '.' + parsed.month + '.' + parsed.year + '</strong><br>' +
-emoji + ' <strong>' + phase + '</strong><br>' +
-'<small>' + i18n("moon_age_days", {
-age: moonAge.toFixed(1)}) + '<br>' +
-i18n("moon_illumination", {
-percent: illumination.toFixed(1)}) + '</small>';
-
-showResult(result);
-}, 300);
+        return '<strong>' + formatDate(parsed) + '</strong><br>' +
+            getMoonEmoji(moon.angle) + ' <strong>' + getMoonPhase(moon.angle) + '</strong><br>' +
+            '<small>' + i18n("moon_age_days", {
+                age: moon.age.toFixed(1)
+            }) + '<br>' +
+            i18n("moon_illumination", {
+                percent: moon.illumination.toFixed(1)
+            }) + '</small>';
+    });
 }
 
 function calculateDateMath() {
-var mathType = document.getElementById('mathType').value;
+    var mathType = document.getElementById('mathType').value;
 
-if (mathType === 'add') {
-// Přičítání/odčítání dnů
-var dateStr = document.getElementById('mathDate1').value.trim();
-var days = parseInt(document.getElementById('mathDays').value);
+    if (mathType === 'add') {
+        // Přičítání/odčítání dnů
+        var dateStr = document.getElementById('mathDate1').value.trim();
+        var days = parseInt(document.getElementById('mathDays').value, 10);
 
-if (!dateStr || isNaN(days)) {
-showError(i18n("enter_date_and_days"));
-return;
-}
+        if (!dateStr || isNaN(days)) {
+            showError(i18n("enter_date_and_days"));
+            return;
+        }
 
-var parsed = parseDate(dateStr);
-if (!parsed) {
-showError(i18n("invalid_date_format_short"));
-return;
-}
+        var parsed = readDate(dateStr);
+        if (!parsed) return;
 
-showLoading();
-setTimeout(function() {
-var resultDate = addDays(parsed, days);
-var dayOfWeek = getDayOfWeekSimple(resultDate.day, resultDate.month, resultDate.year);
+        var resultDate = addDays(parsed, days);
+        if (resultDate.year < 1) {
+            showError(i18n("year_must_be_at_least_1"));
+            return;
+        }
 
-// Lokalizovaný výstup pro přičítání/odčítání
-var operation = days >= 0 ? '+': '';
-var result = '<strong>' + parsed.day + '.' + parsed.month + '.' + parsed.year +
-' ' + operation + days + ' ' + i18n("days_label") + ':</strong><br>' +
-'<strong>' + resultDate.day + '.' + resultDate.month + '.' + resultDate.year + '</strong><br>' +
-'<small>' + dayOfWeek + '</small>';
+        runCalculation(function() {
+            return '<strong>' + formatDate(parsed) + ' ' + (days >= 0 ? '+' : '') + days + ' ' + i18n("days_label") + ':</strong><br>' +
+                '<strong>' + formatDate(resultDate) + '</strong><br>' +
+                '<small>' + getDayOfWeekSimple(resultDate.day, resultDate.month, resultDate.year) + '</small>';
+        });
+    } else {
+        // Rozdíl mezi daty
+        var dateStr1 = document.getElementById('mathDate2').value.trim();
+        var dateStr2 = document.getElementById('mathDate3').value.trim();
 
-showResult(result);
-}, 300);
-} else {
-// Rozdíl mezi daty
-var dateStr1 = document.getElementById('mathDate2').value.trim();
-var dateStr2 = document.getElementById('mathDate3').value.trim();
+        if (!dateStr1 || !dateStr2) {
+            showError(i18n("enter_both_dates"));
+            return;
+        }
 
-if (!dateStr1 || !dateStr2) {
-showError(i18n("enter_both_dates"));
-return;
-}
+        var parsed1 = readDate(dateStr1);
+        if (!parsed1) return;
+        var parsed2 = readDate(dateStr2);
+        if (!parsed2) return;
 
-var parsed1 = parseDate(dateStr1);
-var parsed2 = parseDate(dateStr2);
+        runCalculation(function() {
+            var diff = Math.abs(getHistoricalJDN(parsed2.day, parsed2.month, parsed2.year) -
+                getHistoricalJDN(parsed1.day, parsed1.month, parsed1.year));
 
-if (!parsed1 || !parsed2) {
-showError(i18n("invalid_date_format_short"));
-return;
-}
-
-showLoading();
-setTimeout(function() {
-var jd1 = getJulianDayNumber(parsed1.day, parsed1.month, parsed1.year);
-var jd2 = getJulianDayNumber(parsed2.day, parsed2.month, parsed2.year);
-var diff = Math.abs(jd2 - jd1);
-
-var years = Math.floor(diff / 365.25);
-var weeks = Math.floor(diff / 7);
-var remainingDays = diff % 7;
-
-// Lokalizovaný výstup pro rozdíl dat
-var result = '<strong>' + i18n("date_difference_title") + '</strong><br>' +
-parsed1.day + '.' + parsed1.month + '.' + parsed1.year + ' ' + i18n("and") + ' ' +
-parsed2.day + '.' + parsed2.month + '.' + parsed2.year + '<br>' +
-'<strong>' + diff + ' ' + i18n("days_count") + '</strong><br>' +
-'<small>' + i18n("date_math_weeks_days", {
-weeks: weeks, days: remainingDays
-}) + '<br>' +
-i18n("date_math_approximately_years", {
-years: years
-}) + '</small>';
-
-showResult(result);
-}, 300);
-}
+            return '<strong>' + i18n("date_difference_title") + '</strong><br>' +
+                formatDate(parsed1) + ' ' + i18n("and") + ' ' + formatDate(parsed2) + '<br>' +
+                '<strong>' + diff + ' ' + i18n("days_count") + '</strong><br>' +
+                '<small>' + i18n("date_math_weeks_days", {
+                    weeks: Math.floor(diff / 7),
+                    days: diff % 7
+                }) + '<br>' +
+                i18n("date_math_full_years", {
+                    years: getFullYears(parsed1, parsed2)
+                }) + '</small>';
+        });
+    }
 }
 
 
-// Calculate sun events
 function calculateSunEventsFunc() {
-var dateStr = document.getElementById('sunEventsDate').value.trim();
-var latitude = parseFloat(document.getElementById('latitude').value);
-var longitude = parseFloat(document.getElementById('longitude').value);
+    var dateStr = document.getElementById('sunEventsDate').value.trim();
+    var latitude = parseCoordinate(document.getElementById('latitude').value);
+    var longitude = parseCoordinate(document.getElementById('longitude').value);
 
-if (!dateStr) {
-showError(i18n("enter_date"));
-return;
+    if (!dateStr) {
+        showError(i18n("enter_date"));
+        return;
+    }
+    if (isNaN(latitude) || isNaN(longitude)) {
+        showError(i18n("enter_valid_coordinates"));
+        return;
+    }
+    if (latitude < -90 || latitude > 90) {
+        showError(i18n("latitude_range"));
+        return;
+    }
+    if (longitude < -180 || longitude > 180) {
+        showError(i18n("longitude_range"));
+        return;
+    }
+
+    var parsed = readDate(dateStr);
+    if (!parsed) return;
+
+    runCalculation(function() {
+        var sunEvents = calculateSunEvents(parsed.day, parsed.month, parsed.year, latitude, longitude);
+        if (sunEvents.error) throw new Error('sun events');
+
+        var result = '<strong>' + i18n("sun_events_title_date", {
+            date: formatDate(parsed)
+        }) + '</strong><br>';
+
+        if (sunEvents.polarNight || sunEvents.polarDay) {
+            var isNight = sunEvents.polarNight;
+            return result + '<strong>' + (isNight ? '🌑 ' + i18n("polar_night") : '🌞 ' + i18n("polar_day")) + '</strong><br>' +
+                '<small>' + i18n(isNight ? "polar_night_explanation" : "polar_day_explanation") + '<br>' +
+                i18n("sun_declination") + ': ' + sunEvents.declination + '</small>';
+        }
+
+        return result + '<strong>🌅 ' + i18n("sunrise") + ':</strong> ' + sunEvents.sunrise + '<br>' +
+            '<strong>🌇 ' + i18n("sunset") + ':</strong> ' + sunEvents.sunset + '<br>' +
+            '<strong>⏱️ ' + i18n("day_length") + ':</strong> ' + sunEvents.dayLength + '<br>' +
+            '<small>📍 ' + i18n("coordinates", {
+                lat: latitude.toFixed(4),
+                lon: longitude.toFixed(4)
+            }) + '<br>' +
+            '☀️ ' + i18n("sun_declination") + ': ' + sunEvents.declination + '<br>' +
+            '⏰ ' + i18n("equation_of_time") + ': ' + sunEvents.eqTime + '<br>' +
+            '🕐 ' + i18n("timezone_label") + ': ' + sunEvents.timezone + '<br>' +
+            '📅 ' + i18n("sun_events_month_dst", {
+                month: getMonthName(parsed.month),
+                dst_status: i18n(sunEvents.isDST ? "dst_summer_time" : "dst_standard_time")
+            }) + '</small>';
+    });
 }
 
-if (isNaN(latitude) || isNaN(longitude)) {
-showError(i18n("enter_valid_coordinates"));
-return;
-}
-
-if (latitude < -90 || latitude > 90) {
-showError(i18n("latitude_range"));
-return;
-}
-
-if (longitude < -180 || longitude > 180) {
-showError(i18n("longitude_range"));
-return;
-}
-
-var parsed = parseDate(dateStr);
-if (!parsed) {
-showError(i18n("invalid_date_format_short"));
-return;
-}
-
-showLoading();
-setTimeout(function() {
-var sunEvents = calculateSunEvents(parsed.day, parsed.month, parsed.year, latitude, longitude);
-
-// Debug info for timezone calculation
-var debugTimezone = determineTimezone(longitude, parsed.month);
-var isDSTDebug = parsed.month > 3 && parsed.month < 10 ||
-(parsed.month === 3) ||
-(parsed.month === 10 && false); // October simplified to no DST
-
-// Lokalizovaný hlavní nadpis
-var result = '<strong>' + i18n("sun_events_title_date", {
-date: parsed.day + '.' + parsed.month + '.' + parsed.year
-}) + '</strong><br>';
-
-if (sunEvents.polarNight) {
-result += '<strong>🌑 ' + i18n("polar_night") + '</strong><br>' +
-'<small>' + i18n("polar_night_explanation") + '<br>' +
-i18n("sun_declination") + ': ' + sunEvents.declination + '</small>';
-} else if (sunEvents.polarDay) {
-result += '<strong>🌞 ' + i18n("polar_day") + '</strong><br>' +
-'<small>' + i18n("polar_day_explanation") + '<br>' +
-i18n("sun_declination") + ': ' + sunEvents.declination + '</small>';
-} else {
-result += '<strong>🌅 ' + i18n("sunrise") + ':</strong> ' + sunEvents.sunrise + '<br>' +
-'<strong>🌇 ' + i18n("sunset") + ':</strong> ' + sunEvents.sunset + '<br>' +
-'<strong>⏱️ ' + i18n("day_length") + ':</strong> ' + sunEvents.dayLength + '<br>' +
-'<small>📍 ' + i18n("coordinates", {
-lat: latitude.toFixed(4), lon: longitude.toFixed(4)}) + '<br>' +
-'☀️ ' + i18n("sun_declination") + ': ' + sunEvents.declination + '<br>';
-
-if (sunEvents.eqTime) {
-result += '⏰ ' + i18n("equation_of_time") + ': ' + sunEvents.eqTime + '<br>';
-}
-if (sunEvents.timezone) {
-result += '🕐 ' + i18n("timezone_label") + ': ' + sunEvents.timezone;
-
-// Lokalizované názvy měsíců
-var monthNames = [
-i18n("january"),
-i18n("february"),
-i18n("march"),
-i18n("april"),
-i18n("may"),
-i18n("june"),
-i18n("july"),
-i18n("august"),
-i18n("september"),
-i18n("october"),
-i18n("november"),
-i18n("december")
-];
-
-
-var monthName = monthNames[parsed.month - 1];
-var dstStatus = isDSTDebug ? i18n("dst_summer_time"): i18n("dst_standard_time");
-result += '<br>📅 ' + i18n("sun_events_month_dst", {
-month: monthName, dst_status: dstStatus
-});
-}
-result += '</small>';
-}
-
-showResult(result);
-},
-300);
-}
-
-// Calculate planet positions
 function calculatePlanetPositionsFunc() {
-var dateStr = document.getElementById('planetDate').value.trim();
+    var dateStr = document.getElementById('planetDate').value.trim();
 
-if (!dateStr) {
-showError(i18n("enter_date"));
-return;
-}
+    if (!dateStr) {
+        showError(i18n("enter_date"));
+        return;
+    }
 
-var parsed = parseDate(dateStr);
-if (!parsed) {
-showError(i18n("invalid_date_format_short"));
-return;
-}
+    var parsed = readDate(dateStr);
+    if (!parsed) return;
 
-showLoading();
-setTimeout(function() {
-// Get time inputs
-var timeStr = document.getElementById('planetTime').value || "00:00";
-var timezone = parseInt(document.getElementById('planetTimezone').value) || 0;
-var timeParts = timeStr.split(':');
-var hour = parseInt(timeParts[0]) || 0;
-var minute = parseInt(timeParts[1]) || 0;
+    runCalculation(function() {
+        var timeStr = document.getElementById('planetTime').value || "00:00";
+        var timezone = parseInt(document.getElementById('planetTimezone').value, 10) || 0;
+        var timeParts = timeStr.split(':');
+        var planets = getPlanetPositions(parsed.day, parsed.month, parsed.year,
+            parseInt(timeParts[0], 10) || 0, parseInt(timeParts[1], 10) || 0, timezone);
 
-var planets = getPlanetPositions(parsed.day, parsed.month, parsed.year, hour, minute, timezone);
+        var result = '<strong>' + i18n("planet_positions_title_date", {
+            date: formatDate(parsed)
+        }) + '</strong><br>' +
+            '<small>' + i18n("planet_positions_time", {
+                time: timeStr,
+                timezone: (timezone >= 0 ? '+' : '') + timezone
+            }) + '</small><br><br>';
 
-// Lokalizovaný hlavní nadpis a čas
-var result = '<strong>' + i18n("planet_positions_title", {
-date: parsed.day + '.' + parsed.month + '.' + parsed.year
-}) + '</strong><br>' +
-'<small>' + i18n("planet_positions_time", {
-time: timeStr, timezone: (timezone >= 0 ? '+': '') + timezone
-}) + '</small><br><br>';
-
-for (var i = 0; i < planets.length; i++) {
-var planet = planets[i];
-result += '<strong>' + planet.name + '</strong><br>' +
-'📍 ' + planet.position + '<br>' +
-'📐 ' + i18n("planet_elongation") + ': ' + planet.elongation + '<br>' +
-'⭐ ' + i18n("planet_constellation") + ': ' + planet.constellation + '<br>' +
-'✨ ' + i18n("planet_magnitude") + ': ' + planet.magnitude + '<br>' +
-'👁️ ' + planet.visibility + '<br>' +
-'<small>' + planet.type + '</small><br><br>';
-}
-showResult(result);
-},
-300);
+        planets.forEach(function(planet) {
+            result += '<strong>' + planet.name + '</strong><br>' +
+                '📍 ' + planet.position + '<br>' +
+                '📐 ' + i18n("planet_elongation") + ': ' + planet.elongation + '<br>' +
+                '⭐ ' + i18n("planet_constellation") + ': ' + planet.constellation + '<br>' +
+                '✨ ' + i18n("planet_magnitude") + ': ' + planet.magnitude + '<br>' +
+                '👁️ ' + planet.visibility + '<br>' +
+                '<small>' + planet.type + '</small><br><br>';
+        });
+        return result;
+    });
 }
 
 
@@ -3531,105 +2791,103 @@ showResult(result);
 // Calculate eclipses
 
 function calculateEclipsesFunc() {
-var year = parseInt(document.getElementById('eclipsesYear').value);
+    var year = parseInt(document.getElementById('eclipsesYear').value, 10);
 
-if (!year || year < 1000 || year > 3000) {
-showError(i18n("enter_valid_year_1000_3000"));
-return;
-}
+    if (!year || year < 1000 || year > 3000) {
+        showError(i18n("enter_valid_year_1000_3000"));
+        return;
+    }
 
-showLoading();
-setTimeout(function() {
-var eclipses = getEclipses(year);
-var currentYear = new Date().getFullYear();
+    runCalculation(function() {
+        var result = '<strong>' + i18n("eclipses_in_year", {
+            year: year
+        }) + ':</strong><br><small>';
 
-var result = '<strong>' + i18n("eclipses_in_year", {
-year: year
-}) + ':</strong><br>';
+        getEclipses(year).forEach(function(eclipse) {
+            result += '<strong>' + eclipse.type + ' ' + i18n("eclipse_label") + ':</strong> ' + eclipse.date + '<br>';
+            if (eclipse.visibility) {
+                result += i18n("visibility_label") + ': ' + eclipse.visibility + '<br>';
+            } else {
+                result += i18n("eclipse_kind_label") + ': ' + eclipse.kind + '<br>';
+            }
+            result += i18n("eclipse_maximum") + ': ' + eclipse.time + ' UTC' + (eclipse.place ? ' • ' + eclipse.place : '') + '<br><br>';
+        });
 
-if (eclipses.length === 0) {
-result += '<small>' + i18n("no_significant_eclipses_this_year") + '</small>';
-} else {
-result += '<small>';
-
-for (var i = 0; i < eclipses.length; i++) {
-var eclipse = eclipses[i];
-result += '<strong>' + eclipse.type + ' ' + i18n("eclipse_label") + ':</strong> ' + eclipse.date + '<br>';
-result += i18n("visibility_label") + ': ' + eclipse.visibility + '<br>';
-
-if (eclipse.sarosInfo) {
-result += '<em>' + eclipse.sarosInfo + '</em><br>';
-}
-if (eclipse.note) {
-result += '<em>' + eclipse.note + '</em><br>';
-}
-
-result += '<br>';
-}
-
-// Add accuracy note
-if (Math.abs(year - currentYear) <= 10) {
-result += '<em>📍 ' + i18n("accurate_data_recent_years") + '</em>';
-} else if (Math.abs(year - currentYear) <= 50) {
-result += '<em>🔬 ' + i18n("saros_cycles_approximation") + '</em>';
-} else {
-result += '<em>📊 ' + i18n("statistical_approximation_check_sources") + '</em>';
-}
-
-result += '</small>';
-}
-
-showResult(result);
-},
-300);
+        return result + '<em>🔬 ' + i18n("eclipse_calculated_note") + '</em></small>';
+    });
 }
 
 
 // Calculate sidereal time
 
 function calculateSiderealTimeFunc() {
-var dateStr = document.getElementById('siderealDate').value.trim();
-var timeStr = document.getElementById('siderealTime').value;
-var longitude = parseFloat(document.getElementById('siderealLongitude').value);
-var dstOffset = parseInt(document.getElementById('siderealDST').value) || 0;
+    var dateStr = document.getElementById('siderealDate').value.trim();
+    var timeStr = document.getElementById('siderealTime').value;
+    var longitude = parseCoordinate(document.getElementById('siderealLongitude').value);
+    var zone = document.getElementById('siderealTimezone').value;
 
-if (!dateStr || !timeStr) {
-showError(i18n("enter_date_and_time"));
-return;
+    if (!dateStr || !timeStr) {
+        showError(i18n("enter_date_and_time"));
+        return;
+    }
+    if (isNaN(longitude)) {
+        showError(i18n("enter_valid_longitude"));
+        return;
+    }
+    if (longitude < -180 || longitude > 180) {
+        showError(i18n("longitude_range"));
+        return;
+    }
+
+    var parsed = readDate(dateStr);
+    if (!parsed) return;
+
+    var timeParts = timeStr.split(':');
+    var hour = parseInt(timeParts[0], 10);
+    var minute = parseInt(timeParts[1], 10);
+
+    runCalculation(function() {
+        var sidereal = getSiderealTime(parsed.day, parsed.month, parsed.year, hour, minute, longitude, zone);
+
+        return '<strong>' + i18n("sidereal_time_title_date", {
+            date: formatDate(parsed)
+        }) + '</strong><br>' +
+            '<strong>' + i18n("local_time_label") + ':</strong> ' + hour + ':' + pad2(minute) + ' (' + sidereal.timezone + ')<br>' +
+            '<strong>' + i18n("utc_time_label") + ':</strong> ' + sidereal.utcTime + '<br>' +
+            '<strong>' + i18n("greenwich_sidereal_time") + ':</strong> ' + sidereal.gst + '<br>' +
+            '<strong>' + i18n("local_sidereal_time") + ':</strong> ' + sidereal.lst + '<br>' +
+            '<small>' + i18n("lst_in_degrees") + ': ' + sidereal.lstDegrees + '<br>' +
+            i18n("longitude_label") + ': ' + longitude.toFixed(4) + '°</small>';
+    });
 }
 
-if (isNaN(longitude)) {
-showError(i18n("enter_valid_longitude"));
-return;
+// Naplní výběr pásma u hvězdného času: 1. položka = pásmo zařízení, dále pevné posuny
+function setupSiderealTimezones() {
+    var select = document.getElementById('siderealTimezone');
+    if (!select) return;
+    var offsets = [-9.5, -3.5, 3.5, 4.5, 5.5, 5.75, 6.5, 9.5, 10.5, 12.75];
+    for (var h = -12; h <= 14; h++) offsets.push(h);
+    offsets.sort(function(a, b) {
+        return a - b;
+    });
+    offsets.forEach(function(offset) {
+        var option = document.createElement('option');
+        option.value = String(offset);
+        option.textContent = formatOffset(offset * 3600000);
+        select.appendChild(option);
+    });
 }
 
-var parsed = parseDate(dateStr);
-if (!parsed) {
-showError(i18n("invalid_date_format_short"));
-return;
-}
-
-var timeParts = timeStr.split(':');
-var hour = parseInt(timeParts[0]);
-var minute = parseInt(timeParts[1]);
-
-showLoading();
-setTimeout(function() {
-var sidereal = getSiderealTime(parsed.day, parsed.month, parsed.year, hour, minute, longitude, dstOffset);
-
-var result = '<strong>' + i18n("sidereal_time_title_date", {
-date: parsed.day + '.' + parsed.month + '.' + parsed.year
-}) + '</strong><br>' +
-'<strong>' + i18n("local_time_label") + ':</strong> ' + hour + ':' + (minute < 10 ? '0': '') + minute + ' (' + sidereal.timezone + ')<br>' +
-'<strong>' + i18n("utc_time_label") + ':</strong> ' + sidereal.utcTime + '<br>' +
-'<strong>' + i18n("greenwich_sidereal_time") + ':</strong> ' + sidereal.gst + '<br>' +
-'<strong>' + i18n("local_sidereal_time") + ':</strong> ' + sidereal.lst + '<br>' +
-'<small>' + i18n("lst_in_degrees") + ': ' + sidereal.lstDegrees + '<br>' +
-i18n("longitude_label") + ': ' + longitude.toFixed(4) + '°<br>' +
-i18n("timezone_info") + ': ' + Math.round(longitude / 15) + (dstOffset ? ' + ' + i18n("dst_abbreviation"): '') + '</small>';
-
-showResult(result);
-}, 300);
+// Zkratky z manifest.json (?view=...)
+function openViewFromUrl() {
+    var match = /[?&]view=([a-z-]+)/.exec(window.location.search);
+    if (!match) return;
+    if (match[1] === 'astronomy') {
+        toggleMenu();
+        toggleSubmenu('astronomySubmenu');
+    } else if (document.querySelector('[data-calculator="' + match[1] + '"]')) {
+        showCalculator(match[1]);
+    }
 }
 
 
@@ -3879,20 +3137,6 @@ openLink(link);
 });
 })(linkItems[i]);
 }
-// Link items
-var linkItems = document.querySelectorAll('[data-link]');
-for (var i = 0; i < linkItems.length; i++) {
-(function(item) {
-item.addEventListener('click', function(e) {
-console.log('Link item clicked');
-e.preventDefault();
-e.stopPropagation();
-var link = item.getAttribute('data-link');
-openLink(link);
-});
-})(linkItems[i]);
-}
-
 // Input focus tracking
 var inputs = document.querySelectorAll('input[type="text"], input[type="number"], input[type="time"]');
 for (var i = 0; i < inputs.length; i++) {
@@ -4095,25 +3339,11 @@ var currentMinute = today.getMinutes();
 siderealTime.value = (currentHour < 10 ? '0': '') + currentHour + ':' + (currentMinute < 10 ? '0': '') + currentMinute;
 }
 
-// Set default DST for current season with improved logic
-var siderealDST = document.getElementById('siderealDST');
-if (siderealDST) {
-var currentMonth = today.getMonth() + 1; // 1-12
-// European DST logic: April to September definitely DST, March/October depends on date
-var isDST = false;
-if (currentMonth > 3 && currentMonth < 10) {
-isDST = true; // Definitely DST
-} else if (currentMonth === 3) {
-// In March, assume DST after 25th (simplified)
-isDST = today.getDate() >= 25;
-} else if (currentMonth === 10) {
-// In October, assume DST before 25th (simplified)
-isDST = today.getDate() < 25;
-}
-siderealDST.value = isDST ? "1": "0";
-}
+setupSiderealTimezones();
 
 // Dynamic Cache Name Loading and Service Worker Registration
+// Až po načtení překladů, aby se ve stavovém řádku neobjevil název klíče místo textu
+window.i18nPromise.then(function() {
 initServiceWorkerWithDynamicCache();
 
 // Enhanced fallback cache system for unsupported browsers
@@ -4122,6 +3352,7 @@ console.log('❌ Service Workers not supported');
 showOfflineFallback();
 setupFallbackCache();
 }
+});
 
 // Orientace handling
 window.addEventListener('orientationchange', function() {
@@ -4146,6 +3377,8 @@ dropdown.style.left = 'auto';
 
 // Volání keyboard handling
 setupKeyboardHandling();
+
+openViewFromUrl();
 
 console.log('✅ Application initialization completed successfully');
 
@@ -4353,7 +3586,7 @@ setTimeout(function() {
 statusElement.classList.remove('online');
 }, 6000);
 } else {
-statusElement.textContent = '📱 Offline - vše funguje z cache (' + currentCacheName + ')';
+statusElement.textContent = i18n("connection_offline");
 statusElement.className = 'connection-status offline';
 }
 }
@@ -4363,7 +3596,7 @@ statusElement.className = 'connection-status offline';
 function showCacheBuilding() {
 var statusElement = document.getElementById('connectionStatus');
 if (statusElement) {
-statusElement.textContent = '⏳ Příprava smart cache (' + currentCacheName + ')...';
+statusElement.textContent = i18n("status_cache_building");
 statusElement.className = 'connection-status offline';
 setTimeout(checkCacheStatus, 3000);
 }
@@ -4375,7 +3608,7 @@ var statusElement = document.getElementById('connectionStatus');
 if (statusElement) {
 if (intrusive) {
 // Major update - show prominently
-statusElement.textContent = '🔄 Nová verze - klikněte pro aktualizaci';
+statusElement.textContent = i18n("status_update_click");
 statusElement.className = 'connection-status online';
 statusElement.style.cursor = 'pointer';
 statusElement.onclick = function() {
@@ -4383,18 +3616,19 @@ applyUpdate();
 };
 } else {
 // Background update - subtle notification
-statusElement.textContent = '🔄 Aktualizováno na pozadí - pro aktivaci obnovte stránku';
+var updatedText = i18n("status_updated_background");
+statusElement.textContent = updatedText;
 statusElement.className = 'connection-status online';
 statusElement.style.cursor = 'pointer';
 statusElement.onclick = function() {
-if (confirm('Načíst aktualizovanou verzi aplikace?')) {
+if (confirm(i18n("status_update_confirm"))) {
 window.location.reload();
 }
 };
 
 // Auto-hide after 8 seconds
 setTimeout(function() {
-if (statusElement.textContent.includes('Aktualizováno na pozadí')) {
+if (statusElement.textContent === updatedText) {
 statusElement.classList.remove('online');
 statusElement.style.cursor = 'default';
 statusElement.onclick = null;
@@ -4409,7 +3643,7 @@ statusElement.onclick = null;
 function applyUpdate() {
 var statusElement = document.getElementById('connectionStatus');
 if (statusElement) {
-statusElement.textContent = '⏳ Aplikuje se aktualizace...';
+statusElement.textContent = i18n("status_applying_update");
 statusElement.className = 'connection-status offline';
 statusElement.style.cursor = 'default';
 statusElement.onclick = null;
@@ -4436,14 +3670,14 @@ if (navigator.onLine) {
 // Don't show online status if we're already showing other info
 if (!statusElement.textContent ||
 statusElement.textContent.includes('Offline')) {
-statusElement.textContent = '🌐 Online - background aktualizace aktivní';
+statusElement.textContent = i18n("connection_online");
 statusElement.className = 'connection-status online';
 setTimeout(function() {
 statusElement.classList.remove('online');
 }, 3000);
 }
 } else {
-statusElement.textContent = '📱 Offline - vše funguje z cache (' + currentCacheName + ')';
+statusElement.textContent = i18n("connection_offline");
 statusElement.className = 'connection-status offline';
 }
 }
@@ -4466,7 +3700,7 @@ type: 'CHECK_UPDATES'
 
 var statusElement = document.getElementById('connectionStatus');
 if (statusElement) {
-statusElement.textContent = '🔍 Kontrola aktualizací...';
+statusElement.textContent = i18n("status_checking_updates");
 statusElement.className = 'connection-status online';
 
 setTimeout(function() {
@@ -4481,7 +3715,7 @@ function showOfflineFallback() {
 setupFallbackCache();
 var statusElement = document.getElementById('connectionStatus');
 if (statusElement) {
-statusElement.textContent = '⚠️ Základní cache (prohlížeč nepodporuje PWA)';
+statusElement.textContent = i18n("status_basic_cache");
 statusElement.className = 'connection-status offline';
 }
 }
