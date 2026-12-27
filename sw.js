@@ -1,6 +1,8 @@
 // Fixed Service Worker for Calendar Calculator
 const CACHE_BASE_NAME = 'calendar-calculator';
-const CACHE_VERSION = 'v1.72-' + new Date().getTime();
+// Pevná verze: při každém vydání nové verze aplikace ji ZVYŠTE, jinak uživatelé nedostanou aktualizaci.
+// (Nesmí obsahovat aktuální čas - service worker se restartuje a uloženou cache by pak nenašel.)
+const CACHE_VERSION = 'v1.73';
 const CACHE_NAME = CACHE_BASE_NAME + '-' + CACHE_VERSION;
 
 const URLS_TO_CACHE = [
@@ -8,7 +10,9 @@ const URLS_TO_CACHE = [
     './index.html',
     './i18n.js',
     './manifest.json',
-    './sw.js',
+    './lib/tz-lookup.js',
+    './lib/astronomy.browser.min.js',
+    './icons/icon-192.png',
     './i18n/cs.json',
     './i18n/en.json',
     './i18n/de.json',
@@ -36,27 +40,19 @@ self.addEventListener('install', function(event) {
         .then(function(cache) {
             console.log('SW: Opened cache:', CACHE_NAME);
             
-            return Promise.allSettled(
+            // Uložit se musí všechny soubory; jinak instalace selže a zůstane funkční předchozí verze
+            return Promise.all(
                 URLS_TO_CACHE.map(function(url) {
-                    return fetch(url)
+                    return fetch(url, { cache: 'reload' })
                         .then(function(response) {
-                            if (response.ok) {
-                                return cache.put(url, response);
-                            }
-                            throw new Error('Failed to fetch: ' + url);
-                        })
-                        .catch(function(error) {
-                            console.warn('SW: Failed to cache:', url, error.message);
-                            return Promise.resolve(); // Continue even if some resources fail
+                            if (!response.ok) throw new Error('Failed to fetch: ' + url);
+                            return cache.put(url, response);
                         });
                 })
             );
         })
-        .then(function(results) {
-            const successful = results.filter(r => r.status === 'fulfilled').length;
-            const failed = results.filter(r => r.status === 'rejected').length;
-            
-            console.log(`SW: Cache creation complete. Success: ${successful}, Failed: ${failed}`);
+        .then(function() {
+            console.log('SW: Cache creation complete');
             isInstalled = true;
             
             // Take control immediately
@@ -64,7 +60,7 @@ self.addEventListener('install', function(event) {
         })
         .catch(function(error) {
             console.error('SW: Installation failed:', error);
-            return self.skipWaiting(); // Still skip waiting even on error
+            throw error;
         });
     
     event.waitUntil(installPromise);
